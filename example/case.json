@@ -1,0 +1,9 @@
+{
+  "case_id": "demo-caliper",
+  "output_contract": {
+    "effective_n": "integer",
+    "estimate": "object",
+    "limitations": "array",
+    "sources": "array"
+  }
+}

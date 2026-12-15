@@ -1,0 +1,9 @@
+{
+  "effective_n": {"$from":"demo/stats.json#/flow/included"},
+  "estimate": {
+    "contrast":{"$from":"demo/stats.json#/contrasts/0"},
+    "unit":{"$from":"demo/stats.json#/unit"}
+  },
+  "limitations":["Synthetic example only. Missing reading in B; no practical threshold provided."],
+  "sources":["demo/ledger.csv","demo/stats.json","demo/audit.csv"]
+}

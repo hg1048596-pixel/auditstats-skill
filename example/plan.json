@@ -1,0 +1,13 @@
+{
+  "case_id": "demo-caliper",
+  "source": "measure.csv",
+  "y": "value",
+  "unit": "mm",
+  "group": "arm",
+  "levels": ["B","A"],
+  "method": "welch",
+  "duplicates": "collapse",
+  "missing": ["NA"],
+  "key": ["specimen"],
+  "basis": "Synthetic independent specimens; README demo dictionary confirms replayed export row; B minus A."
+}

@@ -1,0 +1,354 @@
+"""Execute one explicit analysis plan in a fresh output directory."""
+from pathlib import Path
+from collections import Counter
+import math, sys, json, platform, sqlite3, shutil, traceback, os, warnings
+from importlib.metadata import version, PackageNotFoundError
+from evidence import load,save,sha,writecsv,snapshot,read,profile,reconcile,clean
+
+def native(x):
+    if isinstance(x,dict): return {k:native(v) for k,v in x.items()}
+    if isinstance(x,(list,tuple)): return [native(v) for v in x]
+    if hasattr(x,'item'): return x.item()
+    if isinstance(x,Path): return str(x)
+    return x
+
+def checkpoint(out,r):
+    issues=[]
+    def finite(v,path):
+        if isinstance(v,dict): return {k:finite(item,path+'.'+k) for k,item in v.items()}
+        if isinstance(v,list): return [finite(item,path+'['+str(i)+']') for i,item in enumerate(v)]
+        if isinstance(v,float) and not math.isfinite(v):
+            issues.append(path)
+            return None
+        return v
+    clean_result=finite(native(r),'stats')
+    if issues:
+        r['status']=clean_result['status']='partial'
+        note='Non-finite values suppressed; rescale and verify: '+', '.join(issues)
+        if note not in r['issues']: r['issues'].append(note)
+        clean_result['issues']=r['issues']
+    save(out/'stats.json',clean_result)
+
+def validate(p):
+    for k in ('source','y','unit','method','duplicates','basis'):
+        if not isinstance(p.get(k),str) or not p[k].strip(): raise ValueError('Required: '+k)
+    if (type(p['alpha']) not in (int,float) or not 0<p['alpha']<1 or
+        type(p['seed']) is not int or p['seed']<0 or type(p['B']) is not int or not 200<=p['B']<=50000):
+        raise ValueError('Invalid alpha, seed or B')
+    for field in ('levels','key'):
+        if field in p and (not isinstance(p[field],list) or not all(isinstance(v,str) and v for v in p[field])
+                           or len(set(p[field]))!=len(p[field]) or (field=='levels' and not p[field])):
+            raise ValueError(field+' requires distinct nonempty strings in a list')
+    if 'contrasts' in p:
+        if not isinstance(p['contrasts'],list) or any(not isinstance(pair,list) or len(pair)!=2 or
+                not all(isinstance(v,str) and v for v in pair) or pair[0]==pair[1] for pair in p['contrasts']):
+            raise ValueError('contrasts requires an array of two-string arrays')
+        if p['method']=='paired' and p['contrasts']!=[p.get('levels')]:
+            raise ValueError('For paired analyses set direction using levels, omit contrasts')
+        if p['method'] in ('describe','ols','pearson','spearman'):
+            raise ValueError('contrasts not applicable for this method')
+    if p.get('compare') is not None:
+        spec=p['compare']
+        if not isinstance(spec,dict) or not spec.get('path') or not spec.get('table') or set(spec)-{'path','table','map','numeric'}:
+            raise ValueError('Invalid compare: require path, table and optional map, numeric')
+        if not isinstance(spec.get('numeric',[]),list) or not isinstance(spec.get('map',{}),dict):
+            raise ValueError('compare.numeric must be a list, compare.map a dictionary')
+    if p.get('pair') or p['method']=='paired':
+        if not (p.get('pair') and p['method']=='paired' and len(p.get('levels',[]))==2 and p.get('group')):
+            raise ValueError('Specify pair, group, two ordered levels and paired method')
+    if p['method'] in ('ols','spearman','pearson') and not (p.get('x') and p.get('x_unit')):
+        raise ValueError('Specify x and x_unit')
+    if p.get('x') and p['method'] not in ('ols','spearman','pearson'):
+        raise ValueError('Unexpected x')
+    if p.get('unit_column') and not p.get('factors'): raise ValueError('Supply factors')
+    if p.get('levels') and not p.get('group'): raise ValueError('levels require group')
+    if not isinstance(p.get('key',[]),list): raise ValueError('key must be a list')
+    if not isinstance(p.get('missing',[]),list) or any(not isinstance(x,str) for x in p.get('missing',[])):
+        raise ValueError('missing must be a list of strings')
+    allowed=set('source table encoding delimiter y unit method duplicates basis alpha seed B pair group levels x x_unit key missing unit_column factors contrasts compare case_id sensitivity'.split())
+    if not isinstance(p.get('sensitivity',[]),list) or set(p.get('sensitivity',[]))-{'iqr','collapse'}:
+        raise ValueError('sensitivity must be an array containing iqr and/or collapse')
+    if set(p)-allowed: raise ValueError('Unknown plan keys: '+str(set(p)-allowed))
+
+def draw(log,p,r,out):
+    os.environ.setdefault('MPLCONFIGDIR',str(out.resolve().parent/'.mplcache'))
+    import matplotlib as mpl
+    mpl.use('Agg')
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from scipy import stats
+    mpl.rcParams.update({'font.size':10,'axes.spines.top':False,'axes.spines.right':False,'axes.grid':False,
+                         'axes.unicode_minus':False,'svg.fonttype':'none','svg.hashsalt':'auditstats'})
+    used=[e for e in log if e['used']]
+    levels=list(r['by_group'])
+    fig,(ax,bx)=plt.subplots(1,2,figsize=(11,4.8),layout='constrained')
+    color='#126b72'
+    label=p['y']+' ['+p['unit']+']'
+    ys=np.array([e['y'] for e in used])
+    if p.get('x'):
+        xs=np.array([e['x'] for e in used])
+        ax.scatter(xs,ys,s=16,alpha=.5,color=color)
+        ax.set_xlabel(p['x']+' ['+p['x_unit']+']')
+        ax.set_ylabel(label)
+        ax.set_title('Observations')
+        fit=r.get('association',{})
+        if 'slope' in fit:
+            pred=fit['intercept']+xs*fit['slope']
+            ax.plot(xs,pred,color='#b54320')
+            bx.scatter(pred,ys-pred,s=15,alpha=.5,color=color)
+            bx.axhline(0,ls='--',color='gray')
+            bx.set(xlabel='Fitted '+label,ylabel='Residual ['+p['unit']+']',title='Linearity and spread')
+        else:
+            bx.hist(ys,bins='auto',color=color)
+            bx.set(xlabel=label,ylabel='Count',title='Response distribution')
+    elif len(levels)>1:
+        rng=np.random.default_rng(p['seed'])
+        labels=[]
+        pairs={}
+        for j,k in enumerate(levels,1):
+            a=[e for e in used if e['group']==k]
+            labels.append(f'{k}\nn={len(a)}')
+            if not a: continue
+            vals=[e['y'] for e in a]
+            ax.boxplot(vals,positions=[j],widths=.45,showfliers=False,medianprops=dict(color='black'))
+            xx=j if p.get('pair') else j+rng.uniform(-.15,.15,len(a))
+            ax.scatter([xx]*len(a) if p.get('pair') else xx,vals,s=14,alpha=.5,
+                       c=['#b54320' if e['flag_iqr'] else color for e in a])
+            if p.get('pair'):
+                for e in a: pairs.setdefault(e['pair'],[]).append(e['y'])
+            d=r['by_group'][k]
+            interval=d['mean_t_ci']
+            bx.plot(j,d['mean'],'o',color=color)
+            if interval: bx.errorbar(j,d['mean'],yerr=interval[1]-d['mean'],capsize=5,color=color)
+        for vals in pairs.values(): ax.plot([1,2],vals,alpha=.2,color=color)
+        for axis in (ax,bx):
+            axis.set_xticks(range(1,len(labels)+1))
+            axis.set_xticklabels(labels,rotation=25 if len(levels)>4 else 0)
+            axis.set(xlabel=p['group'],ylabel=label,xlim=(.4,len(labels)+.6))
+        ax.set_title('Raw data and quartiles | orange: IQR flag')
+        bx.set_title(f"Means | marginal {100*(1-p['alpha']):g}% t CI where estimable")
+    else:
+        ax.hist(ys,bins='auto',color=color)
+        ax.set(xlabel=label,ylabel='Count',title='Observed distribution')
+        bx.step(np.sort(ys),np.arange(1,len(ys)+1)/len(ys),where='post',color=color)
+        bx.set(xlabel=label,ylabel='Cumulative fraction',title='Empirical CDF',ylim=(0,1.02))
+    comparisons=r.get('contrasts',[])
+    if comparisons and len(comparisons)<=10:
+        bx.clear()
+        bx.axvline(0,ls='--',lw=1,color='#8b999d')
+        rank='cliffs_delta' in comparisons[0]
+        labels=[]
+        for j,c in enumerate(comparisons):
+            estimate=c['cliffs_delta'] if rank else c['mean_diff']
+            interval=c['delta_boot']['ci'] if rank else c['ci']
+            labels.append(c['first']+' vs '+c['second'])
+            if interval:
+                bx.hlines(j,*interval,lw=2,color=color)
+                bx.plot(interval,[j,j],'|',color=color)
+            bx.plot(estimate,j,'o',color='#b54320')
+        bx.set_yticks(range(len(labels)))
+        bx.set_yticklabels(labels)
+        bx.set_ylim(len(labels)-.4,-.6)
+        bx.set_xlabel("Cliff's delta" if rank else 'First minus second ['+p['unit']+']')
+        bx.set_title(f"Pointwise {100*(1-p['alpha']):g}% "+('bootstrap' if rank else 't')+' CI')
+    fig.savefig(out/'figure.svg' ,metadata={'Date':None})
+    fig.savefig(out/'figure.png',dpi=150)
+    plt.close(fig)
+
+def audit(out,log,rows,fields,r):
+    header=list(log[0]) if log else ['record','group','y','used','reasons']
+    def export(only):
+        for e,row in zip(log,rows):
+            if only and not e['used']: continue
+            yield [('|'.join(e[k]) if k=='reasons' else e[k]) for k in header]+list(row.values())
+    for name,only in [('ledger',False),('clean',True)]:
+        writecsv(out/(name+'.csv'),header+['raw.'+k for k in fields],export(only))
+    r['flow']=dict(raw=len(rows),included=sum(e['used'] for e in log),
+                   excluded=sum(not e['used'] for e in log),
+                   first_reason=dict(Counter(e['reasons'][0] for e in log if e['reasons'])),
+                   all_reasons_overlap=dict(Counter(k for e in log for k in e['reasons'])),
+                   flagged_retained=sum(e['flag_iqr'] for e in log))
+    r['flow_by_label']={}
+    for e in log:
+        d=r['flow_by_label'].setdefault(e['group'],dict(raw=0,included=0,first_reason={},all_reasons_overlap={}))
+        d['raw']+=1
+        d['included']+=int(e['used'])
+        for i,code in enumerate(e['reasons']):
+            for bucket in (['first_reason','all_reasons_overlap'] if i==0 else ['all_reasons_overlap']):
+                d[bucket][code]=d[bucket].get(code,0)+1
+    for d in r['flow_by_label'].values():
+        d['excluded_fraction']=1-d['included']/d['raw']
+
+def sql_check(log,out,r):
+    """Reaggregate eligible ledger values with a separate SQL engine."""
+    ddl='CREATE TABLE audit(record INTEGER PRIMARY KEY, label TEXT NOT NULL, y REAL, used INTEGER NOT NULL);'
+    sql="""SELECT label, COUNT(*) AS raw_n, SUM(used) AS included_n,
+ COUNT(CASE WHEN used=1 THEN y END) AS observed_n,
+ AVG(CASE WHEN used=1 THEN y END) AS avg_y,
+ MIN(CASE WHEN used=1 THEN y END) AS min_y,
+ MAX(CASE WHEN used=1 THEN y END) AS max_y
+FROM audit GROUP BY label ORDER BY label;"""
+    (out/'audit.sql').write_text(ddl+'\n-- Populate from ledger.csv as in run.py sql_check().\n'+sql+'\n',encoding='utf8')
+    import math
+    from contextlib import closing
+    with closing(sqlite3.connect(':memory:')) as db:
+        db.execute(ddl)
+        db.executemany('INSERT INTO audit VALUES (?,?,?,?)',
+                       [(e['record'],e['group'],e['y'],int(e['used'])) for e in log])
+        q=db.execute(sql)
+        result=q.fetchall()
+        writecsv(out/'audit.csv',[desc[0] for desc in q.description],result)
+        for label,raw,n,count,avg,lo,hi in result:
+            cell=r['by_group'].get(label,{'n':0})
+            if count!=n or cell['n']!=n or raw!=r['flow_by_label'][label]['raw']:
+                raise ValueError('SQL/analysis counts disagree for '+label)
+            if n and not all(math.isclose(v,cell[k],rel_tol=1e-9,abs_tol=1e-10)
+                             for k,v in [('mean',avg),('min',lo),('max',hi)]):
+                raise ValueError('SQL/analysis values disagree for '+label)
+    r['sql_check']={'input':'analysis ledger in memory (not raw database)','query':'audit.sql','result':'audit.csv',
+                    'checked':['counts','mean','min','max'],'status':'matched'}
+
+
+def raw_audit(dbfile,table,mapping,p,out,prefix):
+    """Count actual SQLite storage classes before cleaning or coercion."""
+    from evidence import dbopen,quote
+    keys=[k for k in [p.get('group'),p.get('unit_column')] if k]
+    required=keys+[p['y']]
+    if any(k not in mapping for k in required):
+        return {'status':'unavailable','reason':'projection lacks group, unit or outcome'}
+    names=[quote(mapping[k]) for k in keys]
+    col=quote(mapping[p['y']])
+    group=', '.join(names+[f'typeof({col})'])
+    scalar=f"CASE WHEN typeof({col}) IN ('integer','real') THEN {col} END"
+    sql=(f'SELECT {group}, COUNT(*) AS records, COUNT({col}) AS non_null, '
+         f'AVG({scalar}) AS raw_numeric_storage_mean FROM {quote(table)} '
+         f'GROUP BY {group} ORDER BY {group};')
+    with dbopen(dbfile) as db:
+        q=db.execute(sql)
+        results=q.fetchall()
+        writecsv(out/(prefix+'.csv'),[v[0] for v in q.description],results)
+    (out/(prefix+'.sql')).write_text(sql+'\n',encoding='utf8')
+    return dict(status='queried',query=prefix+'.sql',result=prefix+'.csv',rows=sum(v[-3] for v in results),
+                note='Raw storage groups, before missing codes, unit conversion or exclusions. Not analysis estimates.')
+
+def sensitivity(log,p,r,out):
+    """Optional one-change-at-a-time checks, never overwrite the primary analysis."""
+    from estimates import analyze
+    tests={}
+    for rule in p.get('sensitivity',[]):
+        if rule=='iqr':
+            drop={e['record'] for e in log if e['used'] and e['flag_iqr']}
+        else:
+            drop={e['record'] for e in log if e['used'] and e['duplicate_of']}
+        if p.get('pair'):
+            pair_ids={e['pair'] for e in log if e['record'] in drop}
+            drop={e['record'] for e in log if e['used'] and e['pair'] in pair_ids}
+        if not drop:
+            tests[rule]={'status':'no change','dropped_records':[]}
+            continue
+        alt=[dict(e,used=e['used'] and e['record'] not in drop,flag_iqr=False) for e in log]
+        item=tests[rule]={'status':'partial','dropped_records':sorted(drop),'included':sum(e['used'] for e in alt)}
+        try:
+            analyze(alt,p,item)
+            item['status']='computed'
+        except Exception as err:
+            item['reason']=str(err)
+            r['issues'].append('Sensitivity unavailable: '+rule)
+    if tests:
+        save(out/'sensitivity.json',native(tests))
+        r['sensitivity']={k:v['status'] for k,v in tests.items()}
+
+
+def run(file,out):
+    file=Path(file).resolve()
+    out=Path(out).resolve()
+    out.mkdir(parents=True,exist_ok=False)
+    r={'status':'partial','issues':[],'environment':dict(python=platform.python_version(),platform=platform.platform(),
+                                                           sqlite=sqlite3.sqlite_version)}
+    for package in ('numpy','scipy','matplotlib'):
+        try: r['environment'][package]=version(package)
+        except PackageNotFoundError: r['environment'][package]='absent'
+    for name in ['run.py','evidence.py','estimates.py','check.py']:
+        shutil.copyfile(Path(__file__).with_name(name),out/name)
+    stage='plan'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always',RuntimeWarning)
+        try:
+            from check import parse
+            p={'seed':1729,'alpha':.05,'B':2000,**parse(file)}
+            validate(p)
+            r.update(case_id=p.get('case_id'),basis=p['basis'],unit=p['unit'],alpha=p['alpha'],method=p['method'])
+            stage='snapshot'
+            source=snapshot(file.parent/p['source'],out,'source')
+            r['source']=dict(original=p['source'],snapshot=source.name,sha256=sha(source))
+            p['source']=source.name
+            save(out/'plan.json',p)
+            stage='parse'
+            fields,rows,sql=read(source,p.get('table'),p.get('delimiter'),p.get('encoding','utf-8-sig'))
+            r['source']['sql']=sql
+            missing=set(p.get('missing',[]))|{''}
+            save(out/'profile.json',profile(fields,rows,missing))
+            if sql:
+                from evidence import schema
+                r['source']['schema']=schema(source)
+                r['source']['raw_audit']=raw_audit(source,p['table'],{k:k for k in fields},p,out,'source_raw')
+            if p.get('compare'):
+                try:
+                    spec=p['compare']
+                    db=snapshot(file.parent/spec['path'],out,'mirror')
+                    spec['path']=db.name
+                    save(out/'plan.json',p)
+                    r['comparison']=reconcile(fields,rows,db,spec,missing)
+                    r['comparison']['raw_audit']=raw_audit(db,spec['table'],r['comparison']['map'],p,out,'mirror_raw')
+                    if not r['comparison']['equal_on_projection']: r['issues'].append('Sources disagree; verify authority')
+                    if not r['comparison']['full_projection']: r['issues'].append('Partial projection only')
+                except Exception as exc:
+                    r['issues'].append('Database comparison failed: '+str(exc))
+            stage='clean'
+            log=clean(fields,rows,p)
+            audit(out,log,rows,fields,r)
+            checkpoint(out,r)
+            flow=r['flow']
+            if flow['excluded']>0.2*len(rows): r['issues'].append('Over 20% excluded; assess selection')
+            if any(k in flow['all_reasons_overlap'] for k in ['unknown_unit','conflicting_key','invalid_y','invalid_x','ambiguous_pair']):
+                r['issues'].append('Quarantined records require review')
+            if flow['all_reasons_overlap'].get('full_duplicate',0)<sum(bool(e['duplicate_of']) for e in log):
+                r['issues'].append('Full repeats retained; justify independence or sensitivity')
+            if p['unit'].lower() in ('unknown','unspecified','未知','未说明'): r['issues'].append('Unit unresolved')
+            if p.get('key') and p['duplicates']=='retain' and any(e['used'] and e['duplicate_of'] for e in log):
+                raise ValueError('Unique key contradicts retaining repeated records; confirm key or collapse rule')
+            stage='statistics'
+            from estimates import analyze
+            try: analyze(log,p,r)
+            finally:
+                audit(out,log,rows,fields,r)
+                checkpoint(out,r)
+            if r['status']=='partial' and any(s.startswith('Non-finite') for s in r['issues']):
+                raise ValueError('Invalid numeric result')
+            if min((d['n'] for d in r['by_group'].values()),default=0)<5: r['issues'].append('Small cell; weak diagnostics and unstable intervals')
+            for c in r.get('contrasts',[]):
+                for key,value in c.items():
+                    if key.endswith('_boot') and value.get('ci') is None:
+                        r['issues'].append('Insufficient valid resamples for '+key+' '+str([c['first'],c['second']]))
+            stage='crosscheck'
+            sql_check(log,out,r)
+            stage='sensitivity'
+            sensitivity(log,p,r,out)
+            stage='plot'
+            draw(log,p,r,out)
+            r['status']='review' if r['issues'] else 'computed'
+        except Exception as e:
+            r['status']='partial' if 'flow' in r else 'failed'
+            r['issues'].append(stage+': '+type(e).__name__+': '+str(e))
+            (out/'error.log').write_text(traceback.format_exc(),encoding='utf8')
+        r['warnings']=sorted(set(str(w.message) for w in caught))
+    if r['warnings'] and r['status']=='computed': r['status']='review'
+    checkpoint(out,r)
+    save(out/'sha256.json',{f.name:sha(f) for f in sorted(out.iterdir()) if f.is_file()})
+    print(json.dumps({k:r.get(k) for k in ['status','flow','issues','warnings']},ensure_ascii=False))
+    return r
+
+if __name__=='__main__':
+    if len(sys.argv)!=3: raise SystemExit('python run.py PLAN.json NEW_DIRECTORY')
+    sys.exit(2 if run(*sys.argv[1:])['status'] in ('failed','partial') else 0)
+
