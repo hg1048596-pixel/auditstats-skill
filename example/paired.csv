@@ -1,0 +1,13 @@
+rack,part,stage,depth,width
+A,01,pre,8,21
+A,01,post,9,20
+A,02,pre,10,23
+A,02,post,12,24
+A,03,pre,12,20
+A,03,post,13,20
+B,01,pre,7,22
+B,01,post,7,20
+B,02,pre,11,20
+B,02,post,12,21
+B,03,pre,10,23
+B,03,post,16,NA

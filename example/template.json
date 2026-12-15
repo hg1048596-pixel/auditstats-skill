@@ -1,9 +1,41 @@
 {
-  "effective_n": {"$from":"demo/stats.json#/flow/included"},
-  "estimate": {
-    "contrast":{"$from":"demo/stats.json#/contrasts/0"},
-    "unit":{"$from":"demo/stats.json#/unit"}
+  "effective_n": {
+    "$from": "demo/stats.json#/flow/included"
   },
-  "limitations":["Synthetic example only. Missing reading in B; no practical threshold provided."],
-  "sources":["demo/ledger.csv","demo/stats.json","demo/audit.csv"]
+  "estimate": {
+    "contrast": {
+      "$from": "demo/stats.json#/contrasts/0"
+    },
+    "unit": {
+      "$from": "demo/stats.json#/unit"
+    },
+    "description": {
+      "$text": [
+        "B minus A = ",
+        {
+          "$from": "demo/stats.json#/contrasts/0/mean_diff",
+          "digits": 4
+        },
+        " ",
+        {
+          "$from": "demo/stats.json#/unit"
+        },
+        "."
+      ]
+    }
+  },
+  "limitations": [
+    "Synthetic example only. Missing reading in B; no practical threshold provided."
+  ],
+  "sources": [
+    {
+      "$file": "demo/ledger.csv"
+    },
+    {
+      "$file": "demo/stats.json"
+    },
+    {
+      "$file": "demo/audit.csv"
+    }
+  ]
 }

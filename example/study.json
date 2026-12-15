@@ -1,0 +1,19 @@
+{
+  "common": {
+    "source":"paired.csv", "unit":"mm", "method":"paired",
+    "pair":["rack","part"], "key":["rack","part","stage"],
+    "duplicates":"collapse", "group":"stage", "levels":["post","pre"],
+    "missing_by_field":{"width":["NA"]},
+    "sensitivity":["difference_iqr"],
+    "basis":"Example dictionary. Independent parts with two measurements per part, post minus pre."
+  },
+  "analyses": {
+    "depth":{"y":"depth"},
+    "width":{"y":"width"}
+  },
+  "family": {
+    "basis":"Predeclared paired mean contrasts for two dimensions",
+    "adjust":"holm",
+    "members":{"depth":"depth#/contrasts/0","width":"width#/contrasts/0"}
+  }
+}

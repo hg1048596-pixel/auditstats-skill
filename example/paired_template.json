@@ -1,0 +1,5 @@
+{
+  "comparisons":{"$from":"family.json#/results"},
+  "evidence":[{"$file":"depth/pairs.csv"},{"$file":"width/pairs.csv"},{"$file":"family.json"}],
+  "limitations":{"$text":["Small synthetic example; available pairs differ. Depth n=",{"$from":"depth/stats.json#/differences/n"},", width n=",{"$from":"width/stats.json#/differences/n"},". Inspect differential loss and the flagged depth change."]}
+}
