@@ -83,6 +83,14 @@ def edgecases():
     )
     close(rank["contrasts"][0]["p"], 2 / 252)
     require(rank["contrasts"][0]["delta_boot"]["ci"] is None, "Boundary bootstrap")
+    flat = [dict(y=int(j > 7), group=str(j // 5), record=j + 1, used=True) for j in range(10)]
+    opts = dict(method="mannwhitney", alpha=0.05, B=200)
+    rank = {}
+    analyze(flat, opts, rank)
+    require(rank["constant_groups"] == ["0"] and rank["issues"], "Constant rank group")
+    close(rank["contrasts"][0]["p"], 20 / 45)
+    must_fail(analyze, flat, dict(opts, method="welch"), {})
+    must_fail(analyze, [dict(e, y=0) for e in flat], opts, {})
     require(not same(1, True) and same(1, 1.0), "JSON identity")
     must_fail(shape, [1, 1.0], {"uniqueItems": True, "type": "array"}, "array")
     shape([True, 1], {"uniqueItems": True, "type": "array"}, "array")
@@ -283,10 +291,24 @@ def test(root):
         analyze(boundary, dict(method="describe", alpha=0.05), {})
         require(boundary[-1]["flag_iqr"] == flag, "Incorrect strict fence comparison")
     from estimates import spearman_test
+    from estimates import rank_pair_tail, rank_omnibus_tail
+
+    cells = [[1] * z + [0] * (n - z) for n, z in [(40, 2), (200, 2), (200, 1)]]
+    tail = rank_omnibus_tail(cells, 1729)
+    require(tail["p_ratio"] == [14154642088, 134331538088], "Sparse rank-table tail")
+
+    # A sparse third level must still carry the exact allocation weight.
+    _, tail = rank_pair_tail([0, 0, 0, 1, 1], [0] * 23 + [2], 1729)
+    require(tail["p_ratio"] == [8125, 118755], "Tied rank allocations lost")
 
     perfect = spearman_test(np.arange(4), np.arange(4) * 2, 1729)
     close(perfect["p"], 2 / 24)
     close(spearman_test([1, 1, 2, 2], [1, 1, 2, 2], 1729)["p"], 1 / 3)
+    # Exact label permutations, including small borderline cases and ties.
+    ranks = [9, 6, 5, 3, 7, 8, 0, 1, 4, 2]
+    for seed in (1729, 37):
+        exact = spearman_test(range(10), ranks, seed)
+        require(exact["p_ratio"] == [197518, 3628800], "Incorrect full permutation tail")
     before = parse(root / "result.json")
     r = parse(root / "demo" / "stats.json")
     r["flow"]["included"] = 999
@@ -299,6 +321,46 @@ def test(root):
         raise AssertionError("Changed stats accepted")
     require(parse(root / "result.json") == before, "Replaced good result with a failed one")
     print("PASS synthetic reference, Holm, SQLite, conflict quarantine and paired alignment")
+    test_questions(root, sample)
+
+
+def test_questions(root, sample):
+    """Use the same entry points as a user. The synthetic deliverable must not pass as unqualified."""
+    from deliver import create, check
+    from sensitivity import compare
+
+    example = sample / "roles_case.json"
+    folder = create(example, sample / "roles.json", None, root / "roles")
+    output = parse(folder / "result.json")
+    require(check(folder)["status"] == "review", "Missing paired review")
+    require([output[k]["n_pairs"] for k in ("depth", "width")] == [6, 5], "Wrong denominators")
+    close(output["depth"]["change"], 11 / 6)
+    close(output["depth"]["p_holm"], 2 * output["depth"]["p_raw"])
+    require(output["depth"]["reject"] is False, "Wrong family decision")
+    for key, wrong in {
+        "n_pairs": {"$from": "depth/stats.json#/flow/included"},
+        "unit": "cm",
+        "change": {"$from": "width/stats.json#/contrasts/0/mean_diff"},
+        "summary": "This proves equivalence.",
+        "p_holm": {"$from": "depth/stats.json#/contrasts/0/p_holm"},
+    }.items():
+        save(root / "wrong.json", {"depth": {key: wrong}})
+        try:
+            assemble(example, root / "wrong.json", folder / "result.json")
+        except ValueError as e:
+            require("/depth/" + key in str(e), "Unrelated failure: " + str(e))
+        else:
+            raise AssertionError("Wrong role accepted: " + key)
+        require(parse(folder / "result.json") == output, "Failed assembly changed result")
+    for method, metric in [("ols", "slope"), ("pearson", "r"), ("spearman", "rho")]:
+
+        def spec(value):
+            return {"association": {metric: value, "p": 0.04}}
+
+        plan = dict(method=method, alpha=0.05)
+        require(bool(compare(spec(0.4), spec(-0.3), plan)), "Direction change missed")
+        require(not compare(spec(0.4), spec(0.3), plan), "Stable direction flagged")
+    print("PASS answer roles, paired denominators, five mismatches and sensitivity controls")
 
 
 if __name__ == "__main__":

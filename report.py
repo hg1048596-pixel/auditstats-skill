@@ -21,6 +21,35 @@ def probability(value, cutoff=None):
     return "在当前数值精度下返回零，须核查尾概率或退化情形" if value == 0 else "= " + fmt(value)
 
 
+def simulation_note(node):
+    if "mc_interval99" not in node:
+        return ""
+    return (
+        f"Monte Carlo 置换 {node['permutations']} 次，种子 {node['seed']}，尾概率按加一法估计，"
+        f"模拟标准误约 {fmt(node['mc_se_approx'])}，模拟尾概率的 99% 区间 {ci(node['mc_interval99'])}。"
+        "该区间只描述模拟误差。"
+    )
+
+
+def rank_direction(node, plan, run):
+    labels = plan.get("labels", {})
+    a, b = [labels.get(k, k) for k in (node["first"], node["second"])]
+    delta = node["cliffs_delta"]
+    med_a, med_b = [run["by_group"][node[k]]["median"] for k in ("first", "second")]
+    opening = (
+        f"{a}和{b}的样本中位数分别为 {fmt(med_a)} 和 {fmt(med_b)} {run['unit']}。"
+        f"两组各取一条观测，共有 {node['n1'] * node['n2']} 个跨组组合。"
+    )
+    if delta == 0:
+        return opening + f"{a}的取值较高和较低的比例相同。"
+    more, less = ("高", "低") if delta > 0 else ("低", "高")
+    return (
+        opening
+        + f"{a}的取值{more}于{b}的组合比{less}于{b}的组合多 {fmt(100 * abs(delta))} 个百分点。"
+        "相等的组合计入分母。这一差值不表示测量值的百分比变化。"
+    )
+
+
 def safe(s):
     return str(s).replace("|", "\\|").replace("\n", " ").replace("<", "&lt;")
 
@@ -122,7 +151,26 @@ def render(out, plan, r, sensitivity=None):
         "Shapiro–Wilk 仅用于诊断。配对分析检查差值，线性模型检查残差。独立性需回查采样设计。",
         "",
     ]
+    if "grade_counts" in r:
+        lines += ["### 各取值的样本数", "", "取值按从小到大排列，未观测到的组内取值记为 0 条。", ""]
+        for label, counts in r["grade_counts"].items():
+            name = plan.get("labels", {}).get(label, label)
+            detail = "，".join(
+                f"{int(v) if float(v).is_integer() else v}（{n} 条）" for v, n in counts
+            )
+            lines += [f"- {safe(name)}，{detail}。"]
+        lines += ["", "等级间距未必相等。优先查看频数、中位数及四分位数。", ""]
     lev = r.get("brown_forsythe")
+    if plan["method"] == "describe":
+        lines += [
+            f"均值的 {coverage} t 区间按独立观测假设计算。样本不足或方差为零时不报告区间。",
+            "",
+        ]
+        for label, d in [("总体", r["overall"])] + (groups if plan.get("group") else []):
+            lines += [
+                f"- {safe(label)}，n={d['n']}，均值 {fmt(d.get('mean'))}，中位数 {fmt(d.get('median'))}，均值区间 {ci(d.get('mean_t_ci'))} {safe(unit)}。"
+            ]
+        lines.append("")
     if lev:
         lines += [
             f"中位数中心 Levene F({lev['df1']}, {lev['df2']}) = {fmt(lev['F'])}，p {probability(lev['p'])}。",
@@ -148,13 +196,15 @@ def render(out, plan, r, sensitivity=None):
                 f"Kruskal–Wallis H({o['df']}) = {fmt(o['H'])}，{o['p_method']} p {probability(o['p'], r['alpha'])}。"
                 f"秩 η²_H = {fmt(o['rank_eta2_H'])}，{coverage} 重抽区间 {ci(o['rank_eta2_boot']['ci'])}。"
             )
-        card("omnibus", text + "总体检验本身不能定位具体组对。")
+        if o.get("rank_eta2_H", 0) < 0:
+            text += "校正后的秩效应估计可能为负，不能读成负的解释比例。"
+        card("omnibus", text + simulation_note(o) + "总体检验本身不能定位具体组对。")
     for i, c in enumerate(r.get("contrasts", [])):
         label = f"{c['first']} 对 {c['second']}（n={c['n1']}、{c['n2']}）"
         if "mean_diff" in c:
             std = "dz" if "dz" in c else "hedges_g"
             text = (
-                f"{label}，前减后均值差 {fmt(c['mean_diff'])} {unit}，点态 {coverage} CI {ci(c['ci'])} {unit}。"
+                f"{label}，{c['first']} 减 {c['second']} 的均值差 {fmt(c['mean_diff'])} {unit}，点态 {coverage} CI {ci(c['ci'])} {unit}。"
                 f"{c['test']}，t({fmt(c['df'])}) = {fmt(c['t'])}，{std} = {fmt(c[std])}，"
                 f"{coverage} 重抽区间 {ci(c[std + '_boot']['ci'])}。"
             )
@@ -168,7 +218,10 @@ def render(out, plan, r, sensitivity=None):
                 f"{label}，{c['test']} U = {fmt(c['U'])}，Cliff δ = {fmt(c['cliffs_delta'])}，"
                 f"{coverage} 重抽区间 {ci(c['delta_boot']['ci'])}。"
             )
-            practical = "Cliff δ 是第一组大于第二组的概率减去小于的概率，不能直接读成中位数差。置换检验要求原假设下可交换。"
+            practical = (
+                rank_direction(c, plan, r)
+                + "Cliff δ 不能直接读成中位数差。秩检验要求原假设下可交换。"
+            )
             if c["delta_boot"]["ci"] is None:
                 practical += "有效重抽不足或分位点退化，不能据此声称效应没有不确定性。"
         if plan.get("family_member"):
@@ -182,7 +235,7 @@ def render(out, plan, r, sensitivity=None):
                 f"按调整后 p {'≤' if plan.get('reject_if', '<=') == '<=' else '＜'} {r['alpha']:g} 的规则，{'拒绝' if c['reject_holm'] else '未拒绝'}原假设。"
                 + practical
             )
-        card("contrasts/" + str(i), text)
+        card("contrasts/" + str(i), text + simulation_note(c))
     if r.get("contrasts"):
         lines += [
             "若预定检验族跨终点，最终判断以 family.json 为准。本页的点态区间不代表同时覆盖。",
@@ -198,7 +251,9 @@ def render(out, plan, r, sensitivity=None):
                 f"简单线性斜率 {fmt(a['slope'])} {unit}/({plan['x_unit']})，{coverage} CI {ci(a['slope_ci'])}，"
                 f"t({a['df']}) = {fmt(a['t'])}，p {probability(a['p'], r['alpha'])}。"
             )
-        card("association", text + "关联本身不证明因果。")
+        if "r" in a:
+            text += "Fisher z 近似区间与双侧 t 检验不互为反演。"
+        card("association", text + simulation_note(a) + "关联本身不证明因果。")
     if sensitivity:
         lines += ["## 探索性重算", ""]
         for rule, a in sensitivity.items():
@@ -208,13 +263,40 @@ def render(out, plan, r, sensitivity=None):
             ]
             if rule == "collapse":
                 lines += ["从原始记录重做去重和匹配。仅在证据支持导出重放时解释此结果。"]
+            if rule == "iqr":
+                lines.append("按响应变量 y 的组内四分位距标记。未发现此类点不能说明模型稳健。")
+            if rule == "max_leverage":
+                h = a["diagnostic"]
+                lines.append(
+                    f"第 {h['record']} 条记录的杠杆值 {fmt(h['hat'])} 超过筛查线 {fmt(h['threshold'])}。仅作单点影响诊断，保留主分析。"
+                )
             if a.get("reason"):
                 lines.append(safe(a["reason"]))
+            if a["status"] == "partial":
+                lines += [
+                    "本次备选估计不可用，不能判断结果是否稳健。保留主分析，核对样本与模型。",
+                    "",
+                ]
+                continue
             lines.extend("- " + safe(x) for x in a.get("issues", []))
+            if plan["method"] == "describe" and "overall" in a:
+                for label, d in [("总体", a["overall"])] + (
+                    list(a["by_group"].items()) if plan.get("group") else []
+                ):
+                    lines.append(
+                        f"- {safe(label)}，n={d['n']}，均值 {fmt(d.get('mean'))}，中位数 {fmt(d.get('median'))}，均值区间 {ci(d.get('mean_t_ci'))} {safe(unit)}。"
+                    )
+                lines.append("描述量的正负变化需结合零点实际含义解释。")
             if a.get("changes"):
                 lines += [
-                    "- 重算改变了方向或原始检验判断。须说明结果对规则的依赖，不得据此改选主分析。"
+                    "- 方向、区间、样本覆盖或检验判决发生变化。保留主分析，核对受影响的记录、测量和模型，报告结论对处理规则的依赖。"
                 ]
+                if any("changed zero coverage" in s for s in a["changes"]):
+                    lines += [
+                        "- 备选均值区间对零的覆盖发生变化。核实零点是否有科学含义，勿据此改判预先指定的检验。"
+                    ]
+                if any("Direction reversed" in s for s in a["changes"]):
+                    lines += ["- **方向反转**。两组估计的正负号相反，不能断言方向稳健。"]
                 lines.extend("  - " + safe(x) for x in a["changes"])
             for val in a.get("contrasts", []):
                 value = val.get("mean_diff", val.get("cliffs_delta"))

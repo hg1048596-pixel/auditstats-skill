@@ -6,7 +6,7 @@ import sys
 from collections import Counter
 from itertools import combinations
 from pathlib import Path
-from statistics import mean, median
+from statistics import mean, median, stdev
 from tempfile import TemporaryDirectory
 
 from evidence import clean, read, sha
@@ -72,6 +72,25 @@ def source_check(folder, p, r, records, groups, manifest):
         "Pair flags",
     )
     grouped = Counter(e["group"] for e in records)
+    by_label = r["flow_by_label"]
+    need(set(by_label) == set(grouped), "Unexpected or missing label in sample flow")
+    used_counts = Counter(e["group"] for e in replay if e["used"])
+    first = Counter((e["group"], e["reasons"][0]) for e in replay if e["reasons"])
+    all_reasons = Counter((e["group"], reason) for e in replay for reason in e["reasons"])
+    for label, n in grouped.items():
+        counts = by_label[label]
+        need(
+            counts["raw"] == n and counts["included"] == used_counts[label],
+            "Group flow differs from ledger",
+        )
+        near(counts["excluded_fraction"], 1 - used_counts[label] / n, "Group loss")
+        for field, totals in (("first_reason", first), ("all_reasons_overlap", all_reasons)):
+            expected = {
+                code: totals[label, code]
+                for code in f["all_reasons_overlap"]
+                if (label, code) in totals
+            }
+            need(counts[field] == expected, "Group exclusion reasons differ from ledger")
     sql = table(folder / "audit.csv")
     need(Counter(row["label"] for row in sql) == Counter(grouped.keys()), "SQL group multiset")
     for q in sql:
@@ -98,6 +117,18 @@ def source_check(folder, p, r, records, groups, manifest):
         "Incomplete set of groups",
     )
     full = [x for a in groups.values() for x in a]
+    if p["method"] in ("mannwhitney", "kruskal"):
+        flat = [k for k in r["by_group"] if len(set(groups[k])) == 1]
+        need(len(set(full)) > 1 and flat == r.get("constant_groups", []), "Unverified rank spread")
+        if flat:
+            need(
+                r["status"] == "review" and any("组内恒定" in s for s in r["issues"]),
+                "Missing constant group warning",
+            )
+    if p["method"] in ("mannwhitney", "kruskal") and len(set(full)) <= 12:
+        values = sorted(set(full))
+        expected = {k: [[v, groups[k].count(v)] for v in values] for k in r["by_group"]}
+        need(r.get("grade_counts") == expected, "Grade frequencies differ from the ledger")
     for d, a in [(r["overall"], full)] + [(v, groups[k]) for k, v in r["by_group"].items()]:
         if not a:
             continue
@@ -105,6 +136,19 @@ def source_check(folder, p, r, records, groups, manifest):
         near(d["median"], median(a), "Descriptive median")
         near(d["min"], min(a), "Descriptive min")
         near(d["max"], max(a), "Descriptive max")
+        if p["method"] == "describe":
+            need(d["n"] == len(a), "Descriptive n")
+            if len(a) > 1:
+                near(d["sd"], stdev(a), "Descriptive SD")
+            if len(a) < 2 or min(a) == max(a):
+                need(d["mean_t_ci"] is None, "Undefined interval presented as finite")
+            else:
+                from scipy.special import stdtrit
+
+                h = -float(stdtrit(len(a) - 1, p["alpha"] / 2)) * stdev(a) / math.sqrt(len(a))
+                lo, hi = d["mean_t_ci"]
+                near(lo, mean(a) - h, "Descriptive CI lower")
+                near(hi, mean(a) + h, "Descriptive CI upper")
     for k, d in r["by_group"].items():
         actual = [int(e["record"]) for e in records if e["group"] == k and e["flag_iqr"] == "True"]
         need(actual == d.get("flagged_records", []), "IQR flag identity")
@@ -138,6 +182,21 @@ def check_numbers(p, r):
         "Association result mismatch",
     )
     need(not (r["status"] == "computed" and (r["issues"] or r["warnings"])), "Review flags hidden")
+    from probabilities import inference_notes
+
+    need(set(inference_notes(p, r)).issubset(r["issues"]), "Missing inference warning")
+    for node in [r.get("association", {}), r.get("omnibus", {}), *contrasts]:
+        if "Monte Carlo" in node.get("p_method", ""):
+            from scipy.special import betaincinv
+
+            h, n = node["extreme"], node["permutations"]
+            need(
+                [h + 1, n + 1] == node["p_ratio"] and 0 <= h <= n and n > 0,
+                "Inconsistent permutation counts",
+            )
+            lo, hi = node["mc_interval99"]
+            near(lo, 0 if h == 0 else float(betaincinv(h, n - h + 1, 0.005)), "Monte Carlo lower")
+            near(hi, 1 if h == n else float(betaincinv(h + 1, n - h, 0.995)), "Monte Carlo upper")
     for e in contrasts:
         if "mean_diff" not in e:
             need(

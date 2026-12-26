@@ -172,10 +172,13 @@ def assemble(case_file, template_file, dest):
         )
     require(isinstance(result, dict), "Expected top-level object")
     result.setdefault("case_id", case["case_id"])
+    from answers import audit
+
+    assessment = audit(root, case_file, result, refs, fill=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         f = Path(tmp) / "candidate.json"
         save(f, result)
-        contract(case_file, f)
+        contract(case_file, f, _shape_only=True)
         save(
             root / (dest.stem + ".sources.json"),
             dict(
@@ -183,11 +186,15 @@ def assemble(case_file, template_file, dest):
                 template_sha256=sha(template_file),
                 result_sha256=sha(f),
                 bindings=refs,
+                assessment=assessment,
                 models=dependencies,
             ),
         )
         os.replace(f, dest)
-    print("Wrote", dest, "| bound fields:", len(refs))
+    print("Wrote", dest, "| verified roles:", len(assessment["fields"]), "|", assessment["status"])
+    if assessment["unverified"]:
+        print("Requires review:", assessment["unverified"])
+    return assessment
 
 
 if __name__ == "__main__":

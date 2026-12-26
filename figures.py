@@ -284,7 +284,7 @@ def centered(board, x, y, value, width=104, emph=False, color=INK, size=10):
 
 
 def interval_text(row):
-    ci = row["ci"]
+    ci = row.get("quartiles", row["ci"])
     return "[" + ", ".join(map(num, ci)) + "]" if ci is not None else None
 
 
@@ -301,7 +301,13 @@ def raw_panel(b, s, used, top, step):
     ax.set_ylim(len(gl) - 0.5, -0.5)
     b.label(19, top - 15, tr("A   原始观测", "A   Observations"), 11.4, BLUE, True, width=116)
     b.label(140, top - 15, f"{s['y']}  [{s['unit']}]", 10.2, MUTED, width=247)
-    for x, cn, en in [(445, "均值", "Mean"), (531, "中位数", "Median"), (617, "标准差", "SD")]:
+    ordered = s["method"] in ("kruskal", "mannwhitney")
+    headers = (
+        [(445, "Q1", "Q1"), (531, "中位数", "Median"), (617, "Q3", "Q3")]
+        if ordered
+        else [(445, "均值", "Mean"), (531, "中位数", "Median"), (617, "标准差", "SD")]
+    )
+    for x, cn, en in headers:
         centered(b, x, top - 15, tr(cn, en), 76, False, MUTED, 9.6)
     rng = np.random.default_rng(s["seed"])
     links = {}
@@ -311,8 +317,10 @@ def raw_panel(b, s, used, top, step):
         y = top + (j + 0.5) * step
         b.label(20, y - 5, g["label"], 10.6, INK, True, width=112)
         b.label(20, y + 7, "n=" + str(len(data)), 9, MUTED, width=112)
-        for x, k in [(445, "mean"), (531, "median"), (617, "sd")]:
-            centered(b, x, y, num(g[k]), 77, k == "mean")
+        for x, k in zip(
+            (445, 531, 617), ("q1", "median", "q3") if ordered else ("mean", "median", "sd")
+        ):
+            centered(b, x, y, num(g[k]), 77, k == ("median" if ordered else "mean"))
         if not data:
             continue
         a = np.array([e["y"] for e in data], float)
@@ -358,7 +366,9 @@ def effect_panel(b, s, top, step):
     rows = s["rows"][: s["shown_rows"]]
     method = rows[0]["metric"]
     rank = method == "cliffs_delta"
-    diff = method != "mean"
+    quartiles = method == "median"
+    binary = method == "proportion_1"
+    diff = method in ("cliffs_delta", "mean_diff")
     pct = f"{100 * s['interval_level']:.5g}%"
     suffix = " [" + s["unit"] + "]"
     heading = (
@@ -366,6 +376,10 @@ def effect_panel(b, s, top, step):
     )
     if rank:
         heading = tr("Cliff 效应量 δ", "Cliff's delta")
+    if quartiles:
+        heading = tr("组中位数", "Group median") + suffix
+    if binary:
+        heading = tr("取值为 1 的样本比例", "Proportion with value 1")
     if diff:
         heading += tr(
             "   ·   前组减后组" if not rank else "   ·   正值表示前组更常取大值",
@@ -376,11 +390,13 @@ def effect_panel(b, s, top, step):
     b.label(19, top - 32, "B   " + heading, 11.4, TEAL, True, width=387)
     ci_type = tr("百分位重抽样", "percentile bootstrap") if rank else tr("t", "t")
     if not diff:
-        ci_type = tr("边际 t", "marginal t")
+        ci_type = "Wilson" if binary else tr("边际 t", "marginal t")
     b.label(
         653,
         top - 32,
-        tr(f"逐项 {pct} {ci_type} 置信区间", f"Pointwise {pct} {ci_type} CI"),
+        tr("中间 50% 的样本分布", "Middle 50% of observations")
+        if quartiles
+        else tr(f"逐项 {pct} {ci_type} 置信区间", f"Pointwise {pct} {ci_type} CI"),
         10.4,
         MUTED,
         False,
@@ -394,8 +410,9 @@ def effect_panel(b, s, top, step):
     for row in rows:
         if row["estimate"] is not None:
             vals.append(row["estimate"])
-        if row["ci"] is not None:
-            vals.extend(row["ci"])
+        interval = row.get("quartiles", row["ci"])
+        if interval is not None:
+            vals.extend(interval)
     threshold = s.get("threshold")
     if threshold:
         v = threshold["absolute"]
@@ -404,6 +421,8 @@ def effect_panel(b, s, top, step):
         for edge in [-v, v]:
             ax.axvline(edge, color=TEAL, ls=":", lw=0.86)
     lo, hi = (-1.08, 1.08) if rank else limits(vals)
+    if binary:
+        lo, hi = -0.01 * max(vals), min(hi, 1.01)
     ax.set_xlim(lo, hi)
     ticks(ax, lo, hi)
     if diff:
@@ -419,13 +438,26 @@ def effect_panel(b, s, top, step):
     b.label(
         140,
         top - 10,
-        tr("菱形为估计值，横线为区间", "Diamond = estimate, line = CI"),
+        tr("菱形为中位数，横线为四分位距", "Diamond = median, line = IQR")
+        if quartiles
+        else tr("菱形为估计值，横线为区间", "Diamond = estimate, line = CI"),
         9.2,
         MUTED,
         width=255,
     )
     mid = 471 if diff else 551
-    centered(b, mid, top - 10, tr("估计值和区间", "Estimate and CI"), 137, False, MUTED, 9.2)
+    centered(
+        b,
+        mid,
+        top - 10,
+        tr("中位数及四分位数", "Median [Q1, Q3]")
+        if quartiles
+        else tr("估计值和区间", "Estimate and CI"),
+        155,
+        False,
+        MUTED,
+        9.2,
+    )
     local = s["within_tests"] > 1 and s["p_scope"] == "within_outcome"
     if diff:
         centered(
@@ -444,11 +476,15 @@ def effect_panel(b, s, top, step):
         if diff:
             name += ("  vs  " if rank else "  −  ") + s["labels"][v["second"]]
         b.label(20, cy, name, 10.1, INK, True, width=113)
-        if v["ci"]:
-            ax.plot(v["ci"], [j, j], color=TEAL, lw=1.85, marker="|", ms=7, mew=1.2, zorder=3)
+        interval = v.get("quartiles", v["ci"])
+        if interval:
+            ax.plot(interval, [j, j], color=TEAL, lw=1.85, marker="|", ms=7, mew=1.2, zorder=3)
         if v["estimate"] is not None:
             ax.plot(v["estimate"], j, "D", color=TEAL, mec="white", mew=0.6, ms=7.3, zorder=4)
-        centered(b, mid, cy - 5.8, num(v["estimate"]), 130, True, TEAL, 11.2)
+        shown = num(v["estimate"])
+        if binary:
+            shown += f"  ({v['events']}/{v['n']})"
+        centered(b, mid, cy - 5.8, shown, 176 if binary else 130, True, TEAL, 11.2)
         line = interval_text(v) or tr("区间不可估计", "CI unavailable")
         centered(b, mid, cy + 7, line, 145 if diff else 186, False, MUTED, 9.3)
         if diff:
@@ -486,6 +522,20 @@ def effect_panel(b, s, top, step):
         )
     elif diff:
         notes.append(tr("虚线为零效应。", "Dashed line marks zero effect."))
+    elif quartiles:
+        notes.append(
+            tr(
+                "四分位距表示样本离散程度，不能用作置信区间。",
+                "Quartiles show sample spread. They do not measure precision.",
+            )
+        )
+    elif binary:
+        notes.append(
+            tr(
+                "逐组区间假定独立二项观测，不能用区间重叠判断组间差异。",
+                "Independent binomial observations assumed. Use the omnibus test for group differences.",
+            )
+        )
     else:
         notes.append(
             tr(

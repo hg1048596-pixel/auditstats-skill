@@ -12,7 +12,8 @@ import warnings
 from collections import Counter
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from probabilities import decision_rule, rejected
+from probabilities import decision_rule
+from sensitivity import compare as compare_sensitivity
 
 from evidence import (
     clean,
@@ -457,7 +458,10 @@ def sensitivity(log, p, r, out, fields, rows):
     from estimates import analyze
 
     tests = {}
-    for rule in p.get("sensitivity", []):
+    from sensitivity import leverage
+
+    flag_x = leverage([e for e in log if e["used"]], p["method"])
+    for rule in p.get("sensitivity", []) + (["max_leverage"] if flag_x else []):
         restored = set()
         alt_plan = p
         if rule == "collapse":
@@ -468,6 +472,9 @@ def sensitivity(log, p, r, out, fields, rows):
             before = {e["record"] for e in log if e["used"]}
             after = {e["record"] for e in alt if e["used"]}
             drop, restored = before - after, after - before
+        elif rule == "max_leverage":
+            drop = {flag_x["record"]}
+            alt = [dict(e, used=e["used"] and e["record"] not in drop, flag_iqr=False) for e in log]
         else:
             flag = "flag_delta_iqr" if rule == "difference_iqr" else "flag_iqr"
             drop = {e["record"] for e in log if e["used"] and e.get(flag)}
@@ -484,26 +491,20 @@ def sensitivity(log, p, r, out, fields, rows):
             "restored_records": sorted(restored),
             "included": sum(e["used"] for e in alt),
         }
+        if rule == "max_leverage":
+            item["diagnostic"] = flag_x
         if p.get("pair"):
             item["restored_pairs"] = sorted({e["pair"] for e in alt if e["record"] in restored})
             item["dropped_pairs"] = sorted({e["pair"] for e in log if e["record"] in drop})
         try:
             analyze(alt, alt_plan, item)
-            changes = []
-            for original, new in zip(r.get("contrasts", []), item.get("contrasts", [])):
-                key = "mean_diff" if "mean_diff" in original else "cliffs_delta"
-                if (original["first"], original["second"]) != (new["first"], new["second"]):
-                    raise ValueError("Changed contrast labels; inspect alternative design")
-                if original[key] * new[key] < 0:
-                    changes.append("Direction reversed: " + str([new["first"], new["second"]]))
-                if rejected(original, p) != rejected(new, p):
-                    changes.append("Raw p crossed alpha: " + str([new["first"], new["second"]]))
+            changes = compare_sensitivity(r, item, p)
             if changes:
                 item["changes"] = changes
                 r["issues"].append(
                     "Sensitivity " + rule + " changed the comparison: " + " / ".join(changes)
                 )
-            item["status"] = "review" if item.get("issues") else "computed"
+            item["status"] = "review" if changes or item.get("issues") else "computed"
             if item.get("issues"):
                 r["issues"].append("Review sensitivity diagnostics: " + rule)
         except Exception as err:
@@ -539,7 +540,9 @@ def run(file, out):
         "check.py",
         "report.py",
         "probabilities.py",
+        "sensitivity.py",
         "assurance.py",
+        "answers.py",
         "figures.py",
         "figuredata.py",
         "recheck.py",
@@ -631,8 +634,28 @@ def run(file, out):
                 r["issues"].append("Quarantined records require review")
             if any(e["used"] and e["duplicate_of"] for e in log):
                 r["issues"].append("Full repeats retained; justify independence or sensitivity")
-            if p["unit"].lower() in ("unknown", "unspecified", "未知", "未说明"):
-                r["issues"].append("Unit unresolved")
+            for field in ("unit", "x_unit"):
+                if field in p and p[field].strip().casefold() in (
+                    "",
+                    "unknown",
+                    "unspecified",
+                    "n/a",
+                    "na",
+                    "?",
+                    "null",
+                    "none",
+                    "not reported",
+                    "not specified",
+                    "missing",
+                    "未知",
+                    "不详",
+                    "未说明",
+                    "未提供",
+                    "待确认",
+                    "未注明",
+                    "不明",
+                ):
+                    r["issues"].append("Unit unresolved: " + field + " — 核实字典后再解释数量级")
             if (
                 p.get("key")
                 and p["duplicates"] == "retain"
@@ -655,6 +678,12 @@ def run(file, out):
                 r["issues"].append(
                     "Paired difference normality diagnostic flagged; inspect Q-Q and sensitivity"
                 )
+            if p["method"] == "describe":
+                for name, d in [("overall", r["overall"])] + (
+                    list(r["by_group"].items()) if p.get("group") else []
+                ):
+                    if d.get("mean_t_ci") is None:
+                        r["issues"].append(f"{name} 均值区间不可估计，样本不足或组内方差为零。")
             if p["method"] in ("anova", "welch_anova", "pooled", "welch"):
                 if any(
                     cell.get("shapiro", {}).get("p", 1) < p["alpha"]

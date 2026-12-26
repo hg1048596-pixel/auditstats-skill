@@ -1,0 +1,44 @@
+{
+  "case_id": "synthetic-two-dimensions",
+  "instructions": "Report post minus pre paired mean changes in mm separately for depth and width. Rack and part jointly identify a pair. Keep a pair for an endpoint only if both measurements are valid for it. Give two-sided t tests at 0.05, pointwise 95% intervals, dz, raw p and Holm p over both endpoints. State the adjusted decision and limitations.",
+  "output_contract": {
+    "depth": {
+      "n_pairs": "integer",
+      "change": "number",
+      "unit": "string",
+      "ci95": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {
+          "type": "number"
+        }
+      },
+      "dz": "number",
+      "p_raw": "number",
+      "p_holm": "number",
+      "reject": "boolean",
+      "summary": "string",
+      "evidence": "string"
+    },
+    "width": {
+      "n_pairs": "integer",
+      "change": "number",
+      "unit": "string",
+      "ci95": {
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 2,
+        "items": {
+          "type": "number"
+        }
+      },
+      "dz": "number",
+      "p_raw": "number",
+      "p_holm": "number",
+      "reject": "boolean",
+      "summary": "string",
+      "evidence": "string"
+    }
+  }
+}

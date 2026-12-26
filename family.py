@@ -13,6 +13,47 @@ def bh(ps):
     return list(map(float, corrected(ps, "bh")))
 
 
+def hypothesis_id(path, plan, r, node):
+    """Canonicalize the tested null, independently of directory names and observed p."""
+    from assurance import table
+    import hashlib, json
+
+    method = plan["method"]
+    measures = [plan["y"]]
+    if plan.get("x"):
+        measures.append(plan["x"])
+        # Simple OLS slope and Pearson test the same two-sided zero association.
+        # Keep axes ordered for estimation and reporting, not for counting tests.
+        measures.sort()
+    family_type = "rank" if method in ("spearman", "kruskal", "mannwhitney") else "linear"
+    groups = sorted([node["first"], node["second"]]) if "first" in node else sorted(r["by_group"])
+    rows = [d for d in table(path / "clean.csv") if d["group"] in groups]
+    # Identify paired designs by actual membership, not key column ordering.
+    pairs = {}
+    if plan.get("pair"):
+        for d in rows:
+            pairs.setdefault(d["pair"], []).append(int(d["record"]))
+    varying_scale = (
+        sorted((int(d["record"]), d["factor"]) for d in rows)
+        if len({d["factor"] for d in rows}) > 1
+        else []
+    )
+    identity = [
+        r["source"]["sha256"],
+        plan.get("table"),
+        measures,
+        family_type,
+        plan.get("group"),
+        groups,
+        sorted(sorted(g) for g in pairs.values()),
+        sorted(int(d["record"]) for d in rows),
+        varying_scale,
+    ]
+    return hashlib.sha256(
+        json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
 def evaluate(root, spec):
     root = Path(root).resolve()
     require(
@@ -33,6 +74,7 @@ def evaluate(root, spec):
     rows = {}
     seen = set()
     checked = {}
+    identities = set()
     for name, ref in members.items():
         relative, sep, where = ref.partition("#/")
         path = (root / relative).resolve()
@@ -50,6 +92,7 @@ def evaluate(root, spec):
         if len(key) == 2 and key[0] == "contrasts" and key[1].isdecimal():
             node = r["contrasts"][int(key[1])]
             address = "contrasts/" + str(int(key[1]))
+            require(where == address, "Use a canonical contrast index")
         else:
             require(
                 where in ("omnibus", "association"),
@@ -57,12 +100,21 @@ def evaluate(root, spec):
             )
             node = r[where]
             address = where
+        require(relative == path.relative_to(root).as_posix(), "Use canonical family source paths")
         require((path, address) not in seen, "Repeated comparison: " + ref)
         seen.add((path, address))
+        # A renamed run, swapped group order or different comparison index does not
+        # create another hypothesis. Do not identify a hypothesis by its p value.
+        plan = parse(path / "plan.json")
+        identity = hypothesis_id(path, plan, r, node)
+        require(identity not in identities, "Repeated hypothesis across analysis aliases: " + name)
+        identities.add(identity)
         p = node.get("p")
         require(type(p) in (float, int) and 0 <= p <= 1, "No valid p: " + ref)
         entry = dict(
             source=ref,
+            outcome=plan["y"],
+            hypothesis_id=identity,
             sha256=sha(path / "stats.json"),
             p=p,
             test=node["test"],
@@ -71,6 +123,16 @@ def evaluate(root, spec):
         )
         if "p_ratio" in node:
             entry["p_ratio"] = node["p_ratio"]
+        for field in (
+            "mc_interval99",
+            "p_method",
+            "mc_se_approx",
+            "seed",
+            "permutations",
+            "extreme",
+        ):
+            if field in node:
+                entry[field] = node[field]
         if "slope" in node and r["method"] == "pearson":
             entry.update(
                 estimate=node["r"],
@@ -130,6 +192,17 @@ def evaluate(root, spec):
             reject=rejected(a, dict(alpha=alpha, reject_if=rule)),
             p_bonferroni=float(b),
         )
+    from sensitivity import family_alternatives
+
+    alternatives = family_alternatives(rows, checked, root, spec, parse)
+    from probabilities import simulation_risk
+
+    unstable = simulation_risk(rows, spec)
+    review = (
+        bool(unstable)
+        or any(e["run_status"] == "review" for e in rows.values())
+        or any(a["status"] != "computed" for a in alternatives.values())
+    )
     return dict(
         case_id=spec["case_id"],
         basis=spec["basis"],
@@ -137,7 +210,9 @@ def evaluate(root, spec):
         reject_if=rule,
         alpha=alpha,
         m=m,
-        status="review" if any(e["run_status"] == "review" for e in rows.values()) else "computed",
+        status="review" if review else "computed",
+        sensitivity=alternatives,
+        mc_review=unstable,
         coverage={
             "pointwise": 1 - alpha,
             "bonferroni_per_interval": 1 - alpha / m,
@@ -149,7 +224,7 @@ def evaluate(root, spec):
 
 
 def family_report(dest, result):
-    from report import safe, fmt, ci, probability
+    from report import safe, fmt, ci, probability, simulation_note
     from evidence import writecsv
 
     method = {"holm": "Holm", "bh": "Benjamini–Hochberg", "bonferroni": "Bonferroni"}[
@@ -173,7 +248,7 @@ def family_report(dest, result):
     rows = []
     audit = []
     for name, e in result["results"].items():
-        label = safe(name)
+        label = safe(name) + "（" + safe(e["outcome"]) + "）"
         if "first" in e:
             label += (
                 " · " + safe(e["first"]) + " − " + safe(e["second"])
@@ -213,6 +288,10 @@ def family_report(dest, result):
             "",
         ]
         audit.extend("- " + safe(x) for x in e["issues"] + e["warnings"])
+        if "p_method" in e:
+            audit.append("- " + safe(e["p_method"]) + "。" + simulation_note(e))
+        if name in result["mc_review"]:
+            audit.append("- Monte Carlo 误差可能改变该项校正后的判决，待更精确复算。")
         if "p_ratio" in e:
             x, y = e["p_ratio"]
             if len(str(y)) <= 50:
@@ -246,6 +325,35 @@ def family_report(dest, result):
         ]
     if "Pearson r" in metrics:
         lines += ["Pearson r 为无量纲相关，采用 Fisher z 近似点态区间。相关本身不能说明因果。", ""]
+    if result["sensitivity"]:
+        lines += [
+            "## 同一检验族的敏感性分析",
+            "",
+            "按规则逐项重算，未指定该规则的终点保持原样。样本数按记录计，配对的两次读数分别计数。以下结果不替代主分析。",
+            "",
+        ]
+    for rule, test in result["sensitivity"].items():
+        lines += [f"**{safe(rule)}** · {test['status']}", ""]
+        for name, n in test["sample"].items():
+            lines.append(
+                f"- {safe(name)}，全分析记录 {n['main']} → {n['alternative']}，该检验样本 {n['main_test']} → {n['alternative_test'] or '不可用'}，{n['state']}"
+            )
+        if test["status"] == "partial":
+            lines += [
+                "- 以下成员无法估计，保留完整检验族，停止本次备选校正。 "
+                + "、".join(map(safe, test["unavailable"])),
+                "",
+            ]
+            continue
+        for name, row in test["results"].items():
+            before = result["results"][name]
+            if name in test.get("mc_review", []):
+                lines.append(f"- {safe(name)} 的备选校正判决对模拟误差敏感，须复核。")
+            note = " **校正后判决改变，需复核**" if name in test["changed"] else ""
+            lines.append(
+                f"- {safe(name)}，{method} p {fmt(before['adjusted_p'])} → {fmt(row['adjusted_p'])}，备选分析{'拒绝' if row['reject'] else '未拒绝'}原假设。{note}"
+            )
+        lines.append("")
     lines += ["## 证据与限制", *audit]
     writecsv(
         dest.with_suffix(".csv"),

@@ -58,6 +58,40 @@ def figure_spec(p, r, folder):
         )
     if not rows and group:
         for k, d in r["by_group"].items():
+            ptr = "stats.json#/by_group/" + k.replace("~", "~0").replace("/", "~1")
+            if p["method"] in ("mannwhitney", "kruskal"):
+                counts = r.get("grade_counts", {}).get(k, [])
+                if [v for v, _ in counts] == [0, 1]:
+                    from scipy.stats import binomtest
+
+                    events, n = counts[1][1], d["n"]
+                    interval = binomtest(events, n).proportion_ci(1 - p["alpha"], method="wilson")
+                    rows.append(
+                        dict(
+                            first=k,
+                            metric="proportion_1",
+                            estimate=events / n,
+                            events=events,
+                            n=n,
+                            ci=list(map(float, interval)),
+                            ci_method="Wilson",
+                            pointer="stats.json#/grade_counts/"
+                            + k.replace("~", "~0").replace("/", "~1"),
+                        )
+                    )
+                else:
+                    rows.append(
+                        dict(
+                            first=k,
+                            metric="median",
+                            estimate=d["median"],
+                            quartiles=[d["q1"], d["q3"]],
+                            ci=None,
+                            ci_method=None,
+                            pointer=ptr,
+                        )
+                    )
+                continue
             rows.append(
                 dict(
                     first=k,
@@ -65,7 +99,7 @@ def figure_spec(p, r, folder):
                     estimate=d.get("mean"),
                     ci=d.get("mean_t_ci"),
                     ci_method="marginal t",
-                    pointer="stats.json#/by_group/" + k.replace("~", "~0").replace("/", "~1"),
+                    pointer=ptr,
                 )
             )
     if p.get("x"):
@@ -198,10 +232,24 @@ def caption(s):
         lines.append(
             f"均差参考带 ±{t['absolute']} {unit}。依据 {t['source']}。未检验正式等效性或个体互换性。"
         )
-    lines += ["", f"区间为逐项 {pct} 置信区间。未估得区间时只给点估计和原因定位。"]
+    if rows[0]["metric"] == "median":
+        lines += ["", "图 B 显示中位数与上下四分位数，描述样本分布，不提供置信区间。"]
+    else:
+        lines += ["", f"区间为逐项 {pct} 置信区间。未估得区间时只给点估计和原因定位。"]
+    if rows[0]["metric"] == "proportion_1":
+        lines += ["图 B 按独立二项观测给出取值为 1 的比例及 Wilson 区间。组间差异须另查总体检验。"]
     for v in rows:
         m = v["metric"]
         label = s["labels"].get(v.get("first"), "")
+        if m == "median":
+            q1, q3 = v["quartiles"]
+            lines.append(
+                f"- {label} 中位数 {num(v['estimate'])} {unit}，四分位数 [{num(q1)}, {num(q3)}]。参见 "
+                + v["pointer"]
+            )
+            continue
+        if m == "proportion_1":
+            label += f" {v['events']}/{v['n']}"
         if "second" in v:
             label += (" vs " if m == "cliffs_delta" else " − ") + s["labels"][v["second"]]
         ui = {"mean": unit, "mean_diff": unit, "slope": slope_unit(s)}.get(m, "无量纲")

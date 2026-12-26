@@ -21,7 +21,7 @@ def study(casefile, planfile, out):
     case_id = case["case_id"]
     jobs = spec["analyses"]
     require(isinstance(jobs, dict) and jobs, "analyses must be a nonempty object")
-    require(set(spec) <= {"common", "analyses", "family"}, "Unknown study key")
+    require(set(spec) <= {"common", "analyses", "family", "answers"}, "Unknown study key")
     for name in jobs:
         require(
             re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,62}", name)
@@ -48,8 +48,10 @@ def study(casefile, planfile, out):
         "evidence",
         "check",
         "assemble",
+        "answers",
         "estimates",
         "probabilities",
+        "sensitivity",
         "assurance",
         "figures",
         "figuredata",
@@ -61,6 +63,8 @@ def study(casefile, planfile, out):
     ):
         shutil.copyfile(Path(__file__).with_name(module + ".py"), tools / (module + ".py"))
     replay = {"analyses": {}}
+    if "answers" in spec:
+        replay["answers"] = spec["answers"]
     with (
         tempfile.TemporaryDirectory(dir=out) as scratch,
         (out / "execution.log").open("w", encoding="utf8") as log,
@@ -132,6 +136,7 @@ def study(casefile, planfile, out):
                 with contextlib.redirect_stdout(log):
                     build(out / "family.plan.json", out / "family.json")
                 tracker["family"] = {
+                    "status": parse(out / "family.json")["status"],
                     "file": "family.json",
                     "report": "family.md",
                     "table": "family.csv",
@@ -143,6 +148,8 @@ def study(casefile, planfile, out):
                 tracker["family_error"] = str(e)
                 traceback.print_exc(file=log)
     states = {d["status"] for d in tracker["runs"].values()}
+    if "family" in tracker:
+        states.add(tracker["family"]["status"])
     if not states - {"computed", "review"} and "family_error" not in tracker:
         tracker["status"] = "review" if "review" in states else "computed"
         save(out / "replay.json", replay)

@@ -1,0 +1,105 @@
+{
+  "common": {
+    "source": "paired.csv",
+    "unit": "mm",
+    "method": "paired",
+    "pair": [
+      "rack",
+      "part"
+    ],
+    "key": [
+      "rack",
+      "part",
+      "stage"
+    ],
+    "duplicates": "collapse",
+    "group": "stage",
+    "levels": [
+      "post",
+      "pre"
+    ],
+    "missing_by_field": {
+      "width": [
+        "NA"
+      ]
+    },
+    "sensitivity": [
+      "difference_iqr"
+    ],
+    "basis": "Example dictionary. Independent parts with two measurements per part, post minus pre."
+  },
+  "analyses": {
+    "depth": {
+      "y": "depth"
+    },
+    "width": {
+      "y": "width"
+    }
+  },
+  "family": {
+    "basis": "Predeclared paired mean contrasts for two dimensions",
+    "adjust": "holm",
+    "members": {
+      "depth": "depth#/contrasts/0",
+      "width": "width#/contrasts/0"
+    }
+  },
+  "answers": [
+    {
+      "run": "depth",
+      "population": {"group": "stage", "levels": ["post","pre"], "pair": ["rack","part"], "where": {}, "accept": {}},
+      "y": "depth",
+      "unit": "mm",
+      "method": "paired",
+      "contrast": [
+        "post",
+        "pre"
+      ],
+      "scope": "family",
+      "adjust": "holm",
+      "alpha": 0.05,
+      "m": 2,
+      "basis": "case.instructions depth paired change, post minus pre. Two prespecified endpoints.",
+      "fields": {
+        "/depth/n_pairs": "pairs",
+        "/depth/change": "estimate",
+        "/depth/unit": "unit",
+        "/depth/ci95": "pointwise_ci",
+        "/depth/dz": "dz",
+        "/depth/p_raw": "p_raw",
+        "/depth/p_holm": "p_adjusted",
+        "/depth/reject": "reject",
+        "/depth/summary": "summary",
+        "/depth/evidence": "source"
+      }
+    },
+    {
+      "run": "width",
+      "population": {"group": "stage", "levels": ["post","pre"], "pair": ["rack","part"], "where": {}, "accept": {}},
+      "y": "width",
+      "unit": "mm",
+      "method": "paired",
+      "contrast": [
+        "post",
+        "pre"
+      ],
+      "scope": "family",
+      "adjust": "holm",
+      "alpha": 0.05,
+      "m": 2,
+      "basis": "case.instructions width paired change, post minus pre. Two prespecified endpoints.",
+      "fields": {
+        "/width/n_pairs": "pairs",
+        "/width/change": "estimate",
+        "/width/unit": "unit",
+        "/width/ci95": "pointwise_ci",
+        "/width/dz": "dz",
+        "/width/p_raw": "p_raw",
+        "/width/p_holm": "p_adjusted",
+        "/width/reject": "reject",
+        "/width/summary": "summary",
+        "/width/evidence": "source"
+      }
+    }
+  ]
+}

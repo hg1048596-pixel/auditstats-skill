@@ -77,6 +77,13 @@ def verify(folder):
     r = parse(folder / "stats.json")
     p = parse(folder / "plan.json")
     require(r["status"] in ("computed", "review"), "Incomplete run; inspect issues")
+    require(
+        all(
+            same(r.get(k), p.get(k))
+            for k in ("case_id", "unit", "method", "alpha", "reject_if", "basis")
+        ),
+        "Run declaration differs from saved plan",
+    )
     from assurance import table, source_check, check_numbers, check_report, design_checks
 
     allrows, rows = (table(folder / name) for name in ("ledger.csv", "clean.csv"))
@@ -291,7 +298,9 @@ def verify(folder):
         close(total, o["ss_between"] + o["ss_within"])
         close(o["ss_between"] / total, o["eta2_descriptive"])
     from figuredata import verify_figure
+    from sensitivity import verify_alternatives
 
+    verify_alternatives(folder, p, r, manifest, parse)
     verify_figure(folder, p, r, manifest, parse, same)
     check_report(folder, p, r, manifest, parse)
     print(
@@ -451,7 +460,7 @@ def verify_model(folder, root, case_id):
     return parent
 
 
-def contract(case, result):
+def contract(case, result, *, _shape_only=False):
     c = parse(case)
     r = parse(result)
     require(
@@ -489,6 +498,8 @@ def contract(case, result):
     for k, spec in fields.items():
         require(k in r, "Missing original key: " + k)
         shape(r[k], spec, "result." + k)
+    if _shape_only:
+        return
     target = Path(result).resolve()
     provenance = target.with_suffix(".sources.json")
     if provenance.is_file():
@@ -513,16 +524,35 @@ def contract(case, result):
                 and sha(target.parent / model["path"] / "sha256.json") == model["manifest"],
                 "Model binding drift",
             )
-    print("PASS case_id and basic shape only:", list(fields))
+    from answers import audit
+
+    if not provenance.is_file():
+        record = {"bindings": []}
+    assessment = audit(target.parent, case, r, record["bindings"])
+    if provenance.is_file():
+        require(
+            same(assessment, record.get("assessment")),
+            "Answer audit drift. Rebuild the result and sources together.",
+        )
+    else:
+        assessment["status"] = "review"
+        assessment["warnings"].append("Missing assembly record")
+    print("Original fields:", list(fields), "| role audit:", assessment["status"])
+    if assessment["warnings"]:
+        print("Review:", assessment["warnings"], assessment["unverified"])
     print(
-        "Inspect semantics, field descriptions, nested constraints, citations, files, units and status manually."
+        "Confirm question interpretation, scientific design, limits and nonstandard schema rules separately."
     )
+    return assessment
 
 
 if __name__ == "__main__":
     if len(sys.argv) == 2:
         verify(sys.argv[1])
+    elif len(sys.argv) == 4 and sys.argv[1] == "--strict":
+        if contract(*sys.argv[2:])["status"] != "checked":
+            raise SystemExit(4)
     elif len(sys.argv) == 3:
         contract(*sys.argv[1:])
     else:
-        raise SystemExit("check.py RUN_DIR  |  check.py CASE.json RESULT.json")
+        raise SystemExit("check.py RUN_DIR  |  check.py [--strict] CASE.json RESULT.json")
