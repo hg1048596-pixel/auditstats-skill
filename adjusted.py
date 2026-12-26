@@ -1,7 +1,9 @@
 """Secondary regression on declared numeric columns. No implicit imputation, dummy coding or model search."""
 
 import csv
+import json
 import math
+import os
 import platform
 import shutil
 import sys
@@ -10,9 +12,9 @@ from pathlib import Path
 
 import numpy as np
 import scipy
-from check import parse, require, verify
+from check import parse, require, same, verify
 from estimates import describe, holm
-from evidence import number, save, sha, writecsv
+from evidence import identifier, number, save, sha, writecsv
 from scipy import stats as st
 
 
@@ -29,14 +31,17 @@ def fit(x, y, terms, alpha=0.05, cov="classical", clusters=None):
         "Check values and response variation",
     )
     require(np.all(np.ptp(x, axis=0) > 0), "Constant predictor")
-    center = x.mean(axis=0)
-    scale = x.std(axis=0)
-    z = np.column_stack((np.ones(n), (x - center) / scale))
+    local = x - x[0]
+    local_center = local.mean(axis=0)
+    center = x[0] + local_center
+    scale = local.std(axis=0)
+    z = np.column_stack((np.ones(n), (local - local_center) / scale))
     # Solve in standardized coordinates, then transform both beta and V to original units.
     q, r = np.linalg.qr(z, mode="reduced")
     cond = np.linalg.cond(z)
     require(
-        np.linalg.matrix_rank(z) == k and cond < 1e10, "Rank deficient or numerically unstable design"
+        np.linalg.matrix_rank(z) == k and cond < 1e10,
+        "Rank deficient or numerically unstable design",
     )
     inv = np.linalg.solve(r, np.eye(k))
     transform = np.diag(np.r_[1.0, 1 / scale])
@@ -48,12 +53,14 @@ def fit(x, y, terms, alpha=0.05, cov="classical", clusters=None):
     sse = err @ err
     sst = np.sum((y - y.mean()) ** 2)
     require(
-        sse > sst * np.finfo(float).eps, "Near-perfect fit; inspect leakage or deterministic identities"
+        sse > sst * np.finfo(float).eps,
+        "Near-perfect fit; inspect leakage or deterministic identities",
     )
     h = (q * q).sum(axis=1)
     df = n - k
     mse = sse / df
     issues = []
+    unresolved = np.zeros(k, dtype=bool)
     if cond > 100:
         issues.append("Large standardized condition number; assess collinearity")
     if cov == "classical":
@@ -61,6 +68,13 @@ def fit(x, y, terms, alpha=0.05, cov="classical", clusters=None):
     elif cov == "HC3":
         require(h.max() < 1 - 1e-10, "HC3 undefined at unit leverage")
         influence = weights * (err / (1 - h))
+        # A varying response and positive model SSE do not guarantee that each
+        # coefficient has nonzero HC3 influence. Compare in coefficient units.
+        scale_bound = np.abs(weights) @ ((np.abs(pred) + np.abs(y) + np.abs(err)) / (1 - h))
+        unresolved = np.sum(np.abs(influence), axis=1) <= 64 * np.finfo(float).eps * scale_bound
+        for j in np.flatnonzero(unresolved):
+            term = (["(Intercept)"] + list(terms))[j]
+            issues.append("HC3 influence is effectively zero for " + term + "; inference withheld")
         vcov = influence @ influence.T
     elif cov == "cluster":
         require(clusters is not None and len(clusters) == n, "Missing cluster IDs")
@@ -84,8 +98,8 @@ def fit(x, y, terms, alpha=0.05, cov="classical", clusters=None):
     else:
         raise ValueError("Choose classical, HC3, or cluster covariance")
     se = np.sqrt(np.diag(vcov))
-    require(np.all(se > 0) and np.all(np.isfinite(se)), "Undefined uncertainty")
-    ts = beta / se
+    require(np.all((se > 0) | unresolved) and np.all(np.isfinite(se)), "Undefined uncertainty")
+    ts = np.divide(beta, se, out=np.full(k, np.nan), where=~unresolved)
     ps = 2 * st.t.sf(np.abs(ts), df)
     half = st.t.isf(alpha / 2, df) * se
     vifs = np.diag(np.linalg.inv(z[:, 1:].T @ z[:, 1:] / n))
@@ -100,11 +114,20 @@ def fit(x, y, terms, alpha=0.05, cov="classical", clusters=None):
             p=float(ps[j]),
             ci=[float(beta[j] - half[j]), float(beta[j] + half[j])],
         )
+        if unresolved[j]:
+            item.update(se=None, t=None, p=None, ci=None, inference="unavailable")
         if j:
-            item.update(vif=float(vifs[j - 1]), standardized=float(beta[j] * scale[j - 1] / np.std(y)))
+            item.update(
+                vif=float(vifs[j - 1]), standardized=float(beta[j] * scale[j - 1] / np.std(y))
+            )
         coefficients.append(item)
-    for row, adj in zip(coefficients[1:], holm(ps[1:])):
-        row["p_holm_slopes"] = float(adj)
+    if unresolved[1:].any():
+        issues.append("Incomplete slope family; no Holm decisions")
+        for row in coefficients[1:]:
+            row["p_holm_slopes"] = None
+    else:
+        for row, adj in zip(coefficients[1:], holm(ps[1:])):
+            row["p_holm_slopes"] = float(adj)
     balanced = h < 1 - 1e-10
     if not balanced.all():
         issues.append("Undefined single-record deletion diagnostic at unit leverage")
@@ -122,7 +145,7 @@ def fit(x, y, terms, alpha=0.05, cov="classical", clusters=None):
         rmse_residual=float(np.sqrt(mse)),
         standardized_condition=float(cond),
         coefficients=coefficients,
-        residual_summary=describe(err, alpha),
+        residual_summary=describe(err, alpha, iid=False),
         issues=issues,
     )
     return model, (pred, err, h, cooks)
@@ -135,12 +158,13 @@ def adjusted(folder, specfile, out):
     p = parse(folder / "plan.json")
     r = parse(folder / "stats.json")
     require(
-        spec.get("basis") and spec.get("case_id") == r["case_id"] and r["case_id"] is not None,
+        spec.get("basis") and same(spec.get("case_id"), r["case_id"]) and r["case_id"] is not None,
         "Need same case and adjustment basis",
     )
     require(not p.get("pair"), "Paired observations require a design-specific model")
     require(
-        not set(spec) - {"case_id", "basis", "terms", "cov", "cluster", "alpha"}, "Unknown model field"
+        not set(spec) - {"case_id", "basis", "terms", "cov", "cluster", "cluster_rules", "alpha"},
+        "Unknown model field",
     )
     terms = spec["terms"]
     require(
@@ -158,9 +182,30 @@ def adjusted(folder, specfile, out):
         "cluster must give ID fields only under cluster covariance",
     )
     require(not set(terms).intersection(cluster), "An ID must not double as a continuous predictor")
+    require(len(set(cluster)) == len(cluster), "Repeated cluster ID column")
+    rules = spec.get("cluster_rules", {})
+    require(
+        isinstance(rules, dict)
+        and set(rules) <= set(cluster)
+        and all(v in ("text", "integer") for v in rules.values()),
+        "Invalid cluster_rules",
+    )
+    profile = parse(folder / "profile.json")["columns"]
+    identity = {}
+    for col in cluster:
+        require(col in profile, "Unknown cluster ID: " + col)
+        if col in p.get("key", []):
+            mode = p.get("id_rules", {}).get(col, "text")
+            require(rules.get(col, mode) == mode, "Cluster and parent identity rules conflict")
+        else:
+            storage = set(profile[col].get("storage", {})) - {"NoneType"}
+            require(len(storage) <= 1 or col in rules, "Mixed cluster types; set cluster_rules")
+            mode = rules.get(col, "text")
+        identity[col] = mode
     with open(folder / "clean.csv", encoding="utf8", newline="") as f:
         rows = list(csv.DictReader(f))
     matrix = []
+    distinct = {k: {} for k in terms}
     codes = []
     for e in rows:
         values = []
@@ -169,7 +214,9 @@ def adjusted(folder, specfile, out):
             codeset = set(p.get("missing", []) + p.get("missing_by_field", {}).get(k, []))
             require(
                 v and v not in codeset,
-                "Missing predictor/ID at record " + e["record"] + "; explicitly define complete cases",
+                "Missing predictor/ID at record "
+                + e["record"]
+                + "; explicitly define complete cases",
             )
             if k in terms:
                 from decimal import Decimal
@@ -183,18 +230,44 @@ def adjusted(folder, specfile, out):
                     ),
                     "Numeric sentinel at record " + e["record"],
                 )
-                values.append(number(v))
+                parsed = number(v)
+                require(
+                    distinct[k].setdefault(parsed, Decimal(v)) == Decimal(v),
+                    "Distinct predictor values collide at floating precision. Center before fitting "
+                    + k,
+                )
+                values.append(parsed)
         matrix.append(values)
-        codes.append(tuple(e["raw." + k] for k in cluster))
+        codes_for_row = json.loads(e.get("id_values") or "{}")
+        codes.append(
+            tuple(
+                codes_for_row[k] if k in codes_for_row else identifier(e["raw." + k], identity[k])
+                for k in cluster
+            )
+        )
+    for k, data in distinct.items():
+        lo, hi = min(data.values()), max(data.values())
+        require(
+            max(abs(lo), abs(hi)) <= (hi - lo) * 2**20 or hi == lo,
+            "Large predictor offset. Subtract an exact decimal origin before adjusted fitting: "
+            + k,
+        )
     m, (pred, resid, lev, cook) = fit(
-        matrix, [float(e["y"]) for e in rows], list(terms), spec.get("alpha", p["alpha"]), cov, codes
+        matrix,
+        [float(e["y"]) for e in rows],
+        list(terms),
+        spec.get("alpha", p["alpha"]),
+        cov,
+        codes,
     )
     m.update(
         case_id=p["case_id"],
         unit=p["unit"],
         basis=spec["basis"],
         terms=terms,
+        cluster_rules=identity,
         source_manifest=sha(folder / "sha256.json"),
+        source_directory=os.path.relpath(folder.resolve(), out.resolve()),
         parent_status=r["status"],
         parent_issues=r["issues"],
         parent_warnings=r["warnings"],
@@ -208,13 +281,29 @@ def adjusted(folder, specfile, out):
     save(out / "model.json", spec)
     writecsv(
         out / "influence.csv",
-        ["record", "fitted", "residual", "leverage", "cook_distance"],
+        ["record", "fitted", "residual", "leverage", "cook_distance", "cluster_id"],
         [
-            (row["record"], a, b, c, d if math.isfinite(d) else None)
-            for row, a, b, c, d in zip(rows, pred, resid, lev, cook)
+            (
+                row["record"],
+                a,
+                b,
+                c,
+                d if math.isfinite(d) else None,
+                json.dumps(code, ensure_ascii=False) if code else None,
+            )
+            for row, a, b, c, d, code in zip(rows, pred, resid, lev, cook, codes)
         ],
     )
-    for file in ["adjusted.py", "check.py", "evidence.py", "estimates.py"]:
+    for file in [
+        "adjusted.py",
+        "check.py",
+        "evidence.py",
+        "estimates.py",
+        "probabilities.py",
+        "assurance.py",
+        "report.py",
+        "figuredata.py",
+    ]:
         shutil.copyfile(Path(__file__).with_name(file), out / file)
     save(out / "sha256.json", {f.name: sha(f) for f in sorted(out.iterdir()) if f.is_file()})
     print(m["status"], m["n"], m["covariance"], m["issues"])

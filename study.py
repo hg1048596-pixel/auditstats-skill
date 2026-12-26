@@ -9,7 +9,7 @@ import tempfile
 import traceback
 from pathlib import Path
 
-from check import parse, require, verify
+from check import parse, require, same, verify
 from evidence import save, sha
 from family import build
 from run import run
@@ -25,14 +25,18 @@ def study(casefile, planfile, out):
     for name in jobs:
         require(
             re.fullmatch("[A-Za-z0-9][A-Za-z0-9_-]{0,62}", name)
-            and name not in ("code", "inputs", "plans"),
+            and name.casefold() not in ("code", "inputs", "plans"),
             "Use unique short directory names",
         )
     require(len({k.casefold() for k in jobs}) == len(jobs), "Case-insensitive name collision")
     out.mkdir(parents=True, exist_ok=False)
     os.environ.setdefault("MPLCONFIGDIR", str(out.parent / ".mplcache"))
     tracker = dict(
-        case_id=case_id, status="partial", case_sha256=sha(casefile), study_sha256=sha(planfile), runs={}
+        case_id=case_id,
+        status="partial",
+        case_sha256=sha(casefile),
+        study_sha256=sha(planfile),
+        runs={},
     )
     save(out / "index.json", tracker)
     shutil.copyfile(casefile, out / "case.json")
@@ -45,6 +49,11 @@ def study(casefile, planfile, out):
         "check",
         "assemble",
         "estimates",
+        "probabilities",
+        "assurance",
+        "figures",
+        "figuredata",
+        "recheck",
         "family",
         "study",
         "report",
@@ -61,13 +70,20 @@ def study(casefile, planfile, out):
             entry = tracker["runs"][name] = {"status": "failed"}
             try:
                 p = {**spec.get("common", {}), **job}
-                require(p.get("case_id", case_id) == case_id, "Plan conflicts with original case_id")
+                require(
+                    same(p.get("case_id", case_id), case_id), "Plan conflicts with original case_id"
+                )
                 p["case_id"] = case_id
                 if "family" in spec:
                     p["family_member"] = any(
-                        isinstance(ref, str) and ref.split("#")[0] == name
+                        isinstance(ref, str)
+                        and (out / ref.partition("#")[0]).resolve() == target.resolve()
                         for ref in spec["family"].get("members", {}).values()
                     )
+                    if p["family_member"]:
+                        for k in ("alpha", "reject_if"):
+                            if k in spec["family"]:
+                                p.setdefault(k, spec["family"][k])
                 p["source"] = str((planfile.parent / p["source"]).resolve())
                 if p.get("compare"):
                     p["compare"] = {
@@ -106,8 +122,11 @@ def study(casefile, planfile, out):
             save(out / "index.json", tracker)
         if "family" in spec:
             try:
-                require(spec["family"].get("case_id", case_id) == case_id, "Wrong family case")
+                require(same(spec["family"].get("case_id", case_id), case_id), "Wrong family case")
                 family = {**spec["family"], "case_id": case_id}
+                for k in ("alpha", "reject_if"):
+                    if k in spec.get("common", {}):
+                        family.setdefault(k, spec["common"][k])
                 replay["family"] = family
                 save(out / "family.plan.json", family)
                 with contextlib.redirect_stdout(log):

@@ -48,7 +48,10 @@ def compare(out):
     def calculate(records):
         fit = linregress([float(v[1]) for v in records], [float(v[2]) for v in records])
         return dict(
-            n=len(records), slope=float(fit.slope), intercept=float(fit.intercept), p=float(fit.pvalue)
+            n=len(records),
+            slope=float(fit.slope),
+            intercept=float(fit.intercept),
+            p=float(fit.pvalue),
         )
 
     naive = calculate(basic)
@@ -60,8 +63,12 @@ def compare(out):
     tested = run(out / "plan.json", out / "checked")
     verify(out / "checked")
     result = {k: tested["association"][k] for k in ("slope", "intercept", "p")}
-    result.update(n=tested["overall"]["n"], mirror_match=tested["comparison"]["equal_on_projection"])
-    require(result["n"] == reference["n"] and not result["mirror_match"], "Selection or mirror mismatch")
+    result.update(
+        n=tested["overall"]["n"], mirror_match=tested["comparison"]["equal_on_projection"]
+    )
+    require(
+        result["n"] == reference["n"] and not result["mirror_match"], "Selection or mirror mismatch"
+    )
     for k in ("slope", "intercept", "p"):
         close(result[k], reference[k])
     summary = dict(

@@ -7,6 +7,8 @@ from itertools import combinations, permutations
 import numpy as np
 from scipy import stats as st
 from scipy.special import gammaln
+from probabilities import corrected, mw_counts, rejected
+from evidence import pair_delta
 
 
 def scalar(v):
@@ -18,7 +20,7 @@ def ci_t(m, se, df, alpha):
     return [m - d, m + d]
 
 
-def describe(a, alpha):
+def describe(a, alpha, iid=True):
     a = np.asarray(a, float)
     n = len(a)
     if not n:
@@ -28,7 +30,7 @@ def describe(a, alpha):
     if mn == mx:
         mean = mn
     sd = (0.0 if mn == mx else a.std(ddof=1)) if n > 1 else None
-    se = sd / math.sqrt(n) if n > 1 else None
+    se = sd / math.sqrt(n) if n > 1 and iid else None
     width = q3 - q1
     r = dict(
         n=n,
@@ -44,7 +46,7 @@ def describe(a, alpha):
         iqr=width,
         fences=[q1 - 1.5 * width, q3 + 1.5 * width],
         distinct=len(np.unique(a)),
-        mean_t_ci=ci_t(mean, se, n - 1, alpha) if n > 1 and sd > 0 else None,
+        mean_t_ci=ci_t(mean, se, n - 1, alpha) if iid and n > 1 and sd > 0 else None,
         skew=scalar(st.skew(a, bias=False)) if n >= 3 and mn < mx else None,
         excess_kurtosis=scalar(st.kurtosis(a, bias=False)) if n >= 4 and mn < mx else None,
     )
@@ -57,12 +59,7 @@ def describe(a, alpha):
 
 
 def holm(ps):
-    out = [None] * len(ps)
-    bound = 0.0
-    for rank, i in enumerate(sorted(range(len(ps)), key=ps.__getitem__)):
-        bound = max(bound, min(1.0, (len(ps) - rank) * ps[i]))
-        out[i] = bound
-    return out
+    return list(map(float, corrected(ps, "holm")))
 
 
 def md(a, b, kind, alpha, family):
@@ -97,7 +94,9 @@ def md(a, b, kind, alpha, family):
             "hedges_g": diff
             / s
             * math.exp(
-                gammaln((n + m - 2) / 2) - 0.5 * math.log((n + m - 2) / 2) - gammaln((n + m - 3) / 2)
+                gammaln((n + m - 2) / 2)
+                - 0.5 * math.log((n + m - 2) / 2)
+                - gammaln((n + m - 3) / 2)
             ),
         }
     )
@@ -134,7 +133,7 @@ def boot(fn, groups, p, paired=False):
         if np.isfinite(v):
             samples.append(v)
     alpha = p["alpha"]
-    return dict(
+    interval = dict(
         method="percentile paired rows" if paired else "percentile within groups",
         valid=len(samples),
         requested=p.get("B", 2000),
@@ -142,6 +141,17 @@ def boot(fn, groups, p, paired=False):
         if len(samples) >= 0.95 * p.get("B", 2000)
         else None,
     )
+    if interval["ci"] is None:
+        interval["reason"] = "Fewer than 95% finite resamples"
+    elif interval["ci"][0] == interval["ci"][1]:
+        suppress_interval(interval, "Degenerate bootstrap percentiles; precision unavailable")
+    return interval
+
+
+def suppress_interval(interval, reason):
+    if interval["ci"] is not None:
+        interval["diagnostic_quantiles"] = interval["ci"]
+    interval.update(ci=None, reason=reason)
 
 
 def standardized(a, b, test, p):
@@ -191,7 +201,11 @@ def rank_omnibus_tail(groups, seed):
         hits = sum(score(v) >= observed for v in permutations(ranks.tolist()))
         count = math.factorial(len(ranks))
         return dict(
-            p=hits / count, p_method="exact allocation permutation", permutations=count, extreme=hits
+            p=hits / count,
+            p_ratio=[hits, count],
+            p_method="exact allocation permutation",
+            permutations=count,
+            extreme=hits,
         )
     rng = np.random.default_rng(seed)
     total = 9999
@@ -200,6 +214,7 @@ def rank_omnibus_tail(groups, seed):
     return dict(
         p=prob,
         p_method="Monte Carlo allocation permutation (+1)",
+        p_ratio=[hits + 1, total + 1],
         permutations=total,
         extreme=hits,
         seed=seed,
@@ -250,6 +265,13 @@ def omnibus(groups, kind, p):
             / (1 + 2 * (k - 2) * term)
         )
         df2 = 1 / (3 * term)
+    effect = ssb / (ssb + ssw)
+    interval = boot(eta, groups, p)
+    if min(effect, 1 - effect) <= 64 * np.finfo(float).eps:
+        suppress_interval(
+            interval, "Descriptive eta squared at boundary; unreliable percentile coverage"
+        )
+    interval["interpretation"] = "Descriptive only; do not test zero with percentile bounds"
     return dict(
         test=kind,
         F=f,
@@ -258,8 +280,8 @@ def omnibus(groups, kind, p):
         p=st.f.sf(f, k - 1, df2),
         ss_between=ssb,
         ss_within=ssw,
-        eta2_descriptive=ssb / (ssb + ssw),
-        eta2_boot=boot(eta, groups, p),
+        eta2_descriptive=effect,
+        eta2_boot=interval,
         **({"omega2": (ssb - (k - 1) * msw) / (ssb + ssw + msw)} if kind == "anova" else {}),
     )
 
@@ -277,9 +299,23 @@ def spearman_test(x, y, seed):
             for perm in permutations(b.tolist())
         )
         total = math.factorial(n)
-        return dict(p=hits / total, p_method="exact permutation", extreme=hits, permutations=total)
+        return dict(
+            p=hits / total,
+            p_ratio=[hits, total],
+            p_method="exact permutation",
+            extreme=hits,
+            permutations=total,
+        )
     if (np.array_equal(a, b) or np.array_equal(a, -b)) and len(np.unique(a)) == n:
         logp = math.log(2) - math.lgamma(n + 1)
+        if n <= 1000:
+            count = math.factorial(n)
+            return dict(
+                p=2 / count,
+                p_ratio=[2, count],
+                p_method="exact perfect ordering, no ties",
+                log_p=logp,
+            )
         return dict(p=math.exp(logp), p_method="exact perfect ordering, no ties", log_p=logp)
     if n <= 499 or np.array_equal(a, b) or np.array_equal(a, -b):
         rng = np.random.default_rng(seed)
@@ -289,6 +325,7 @@ def spearman_test(x, y, seed):
         return dict(
             p=prob,
             p_method="Monte Carlo permutation (+1)",
+            p_ratio=[int(hits) + 1, total + 1],
             permutations=total,
             extreme=hits,
             seed=seed,
@@ -312,30 +349,55 @@ def regression(x, y, p):
         r = rho(x, y)
         interval = boot(rho, [x, y], p, True)
         if abs(r) >= 1 - 1e-14:
-            interval.update(ci=None, reason="Perfect rank ordering: degenerate percentile interval")
+            suppress_interval(interval, "Perfect rank ordering: degenerate percentile interval")
         return dict(
             test="Spearman", rho=r, rho_boot=interval, **spearman_test(x, y, p.get("seed", 1729))
         )
-    fit = st.linregress(x, y)
+    x_local, y_local = x - x[0], y - y[0]
+    fit = st.linregress(x_local, y_local)
+    intercept = math.fsum((y[0], fit.intercept, -fit.slope * x[0]))
     r = fit.rvalue
-    residual = y - fit.intercept - x * fit.slope
-    if abs(r) >= 1 or fit.stderr == 0:
-        raise ValueError("Perfect linear fit; inspect deterministic relation")
+    centered_x, centered_y = x_local - x_local.mean(), y_local - y_local.mean()
+    residual = centered_y - centered_x * fit.slope
+    sse = float(residual @ residual)
+    sst = float(centered_y @ centered_y)
+    se = math.sqrt(sse / (n - 2) / float(centered_x @ centered_x))
+    # linregress may derive nonzero uncertainty from a rounded |r| just below 1.
+    # Use the observed residuals and retain the descriptive relation on failure.
+    if abs(r) >= 1 or sse <= np.finfo(float).eps * sst or not se > 0:
+        return dict(
+            test="simple OLS / Pearson",
+            inference="unavailable",
+            reason="Perfect or numerically unresolved fit; inspect deterministic relation",
+            slope=fit.slope,
+            intercept=intercept,
+            r=r,
+            r2=r * r,
+            df=n - 2,
+            sse=sse,
+            slope_ci=None,
+            fisher_r_ci=None,
+            se=None,
+            p=None,
+            t=None,
+            residuals=describe(residual, alpha, iid=False),
+        )
     return dict(
         test="simple OLS / Pearson",
         slope=fit.slope,
-        intercept=fit.intercept,
-        slope_ci=ci_t(fit.slope, fit.stderr, n - 2, alpha),
-        se=fit.stderr,
-        t=fit.slope / fit.stderr,
+        intercept=intercept,
+        slope_ci=ci_t(fit.slope, se, n - 2, alpha),
+        se=se,
+        sse=sse,
+        t=fit.slope / se,
         df=n - 2,
-        p=fit.pvalue,
+        p=2 * st.t.sf(abs(fit.slope / se), n - 2),
         r=r,
         r2=r * r,
         fisher_r_ci=np.tanh(
             np.arctanh(r) + np.array([-1, 1]) * st.norm.isf(alpha / 2) / math.sqrt(n - 3)
         ).tolist(),
-        residuals=describe(residual, alpha),
+        residuals=describe(residual, alpha, iid=False),
     )
 
 
@@ -379,7 +441,7 @@ def analyze(log, p, result):
             cell.sort(key=lambda e: e["pair"])
     groups = {k: np.asarray([e["y"] for e in cell], float) for k, cell in cells.items()}
     result["by_group"] = {k: describe(a, alpha) for k, a in groups.items()}
-    result["overall"] = describe([e["y"] for e in used], alpha)
+    result["overall"] = describe([e["y"] for e in used], alpha, iid=kind != "paired")
     for k, cell in cells.items():
         if not cell:
             continue
@@ -399,6 +461,8 @@ def analyze(log, p, result):
         x = np.asarray([e["x"] for e in used])
         result["x_summary"] = describe(x, alpha)
         result["association"] = regression(x, groups["all"], p)
+        if result["association"].get("inference") == "unavailable":
+            raise ValueError(result["association"]["reason"])
         if kind == "spearman" and result["association"]["rho_boot"]["ci"] is None:
             result.setdefault("issues", []).append(
                 "Spearman bootstrap interval unavailable; review rank ties or degeneracy"
@@ -411,9 +475,32 @@ def analyze(log, p, result):
     if kind == "paired":
         if k != 2 or not p.get("pair"):
             raise ValueError("Expected exactly two paired conditions")
-        diffs = arrays[0] - arrays[1]
+        decimal_diffs = [pair_delta(a, b) for a, b in zip(cells[levels[0]], cells[levels[1]])]
+        diffs = np.asarray(decimal_diffs, dtype=float)
+        if len(set(decimal_diffs)) != len(set(diffs)):
+            raise ValueError(
+                "Pair differences collide after conversion. Rescale using a decimal origin."
+            )
+        delta_error = float(np.max(np.abs((arrays[0] - arrays[1]) - diffs)))
+        if delta_error > 1e-8 * max(float(np.max(np.abs(diffs))), 1e-300):
+            result.setdefault("issues", []).append(
+                "Paired subtraction loses precision in binary64. Exact decimal readings were differenced "
+                "before conversion. Inspect raw decimal_y and delta, not rounded group means."
+            )
+        averages = (arrays[0] + arrays[1]) / 2
+        result["pair_averages"] = describe(averages, alpha)
+        result["overall"].update(
+            n_units=len(averages),
+            se_basis="mean of independent pair averages",
+            mean_df=len(averages) - 1,
+            se=result["pair_averages"]["se"],
+            mean_t_ci=result["pair_averages"]["mean_t_ci"],
+        )
         result["differences"] = describe(diffs, alpha)
-        decimal_diffs = [Decimal(str(a)) - Decimal(str(b)) for a, b in zip(*arrays)]
+        result["differences"].update(
+            calculation="decimal subtraction before float conversion",
+            max_binary_subtraction_error=delta_error,
+        )
         left, right = decimal_fences(decimal_diffs)
         result["differences"]["fences"] = [float(left), float(right)]
         for e in log:
@@ -433,6 +520,9 @@ def analyze(log, p, result):
         result["brown_forsythe"] = dict(F=scalar(lev), p=scalar(lp), df1=k - 1, df2=len(used) - k)
     if kind in ("anova", "welch_anova", "kruskal"):
         result["omnibus"] = omnibus(arrays, kind, p)
+        for key, item in result["omnibus"].items():
+            if key.endswith("_boot") and item["ci"] is None:
+                result.setdefault("issues", []).append(key + ": " + item["reason"])
     elif kind not in ("welch", "paired", "pooled", "mannwhitney") or k != 2:
         raise ValueError("Incompatible method/group count")
     if k > 15 and "contrasts" not in p:
@@ -454,14 +544,23 @@ def analyze(log, p, result):
         if kind in ("kruskal", "mannwhitney"):
             exact = min(len(a), len(b)) <= 8 and len(np.unique(np.r_[a, b])) == len(a) + len(b)
             method = "exact" if exact else "asymptotic"
-            stat, prob = st.mannwhitneyu(a, b, alternative="two-sided", method=method)
+            counts = None
+            if exact:
+                stat = int(st.rankdata(np.r_[a, b])[: len(a)].sum()) - len(a) * (len(a) + 1) // 2
+                counts = mw_counts(len(a), len(b), stat)
+                prob = counts[0] / counts[1]
+            else:
+                stat, prob = st.mannwhitneyu(a, b, alternative="two-sided", method=method)
             n = len(a) + len(b)
             allocations = math.comb(n, min(len(a), len(b))) if n <= 500 else 100001
             if not exact and allocations <= 100000:
                 ranks = (2 * st.rankdata(np.r_[a, b]) - n - 1).astype(int).tolist()
                 observed = abs(sum(ranks[: len(a)]))
-                hits = sum(abs(sum(c)) >= observed for c in combinations(ranks, min(len(a), len(b))))
+                hits = sum(
+                    abs(sum(c)) >= observed for c in combinations(ranks, min(len(a), len(b)))
+                )
                 prob = hits / allocations
+                counts = [hits, allocations]
                 method = "exact allocation permutation"
             est = dict(
                 test="Mann-Whitney " + method,
@@ -470,11 +569,21 @@ def analyze(log, p, result):
                 cliffs_delta=delta(a, b),
                 delta_boot=boot(delta, [a, b], p),
             )
+            if counts is not None:
+                est["p_ratio"] = counts
         else:
             test = {"anova": "pooled", "welch_anova": "welch"}.get(kind, kind)
+            # Reuse the same decimal differences for the t statistic, dz and paired resampling.
+            if test == "paired":
+                a, b = diffs, np.zeros_like(diffs)
             est = md(a, b, test, alpha, len(pairs))
             est["dz_boot" if test == "paired" else "hedges_g_boot"] = standardized(a, b, test, p)
         estimates.append(dict(first=u, second=v, n1=len(a), n2=len(b), **est))
-    for e, adj in zip(estimates, holm([e["p"] for e in estimates])):
-        e.update(p_holm=adj, reject_holm=bool(adj < alpha))
+    for e, adj in zip(estimates, corrected(estimates, "holm")):
+        e.update(p_holm=float(adj), reject_holm=rejected(adj, p))
+        for key, item in e.items():
+            if key.endswith("_boot") and item["ci"] is None:
+                result.setdefault("issues", []).append(
+                    f"{e['first']} vs {e['second']} {key}: " + item["reason"]
+                )
     result["contrasts"] = estimates

@@ -57,7 +57,9 @@ for name, get, method in [
     d = get()
     path = root / name
     path.mkdir()
-    rows = [(str(i).zfill(4), float(x[0]), int(y)) for i, (x, y) in enumerate(zip(d.data, d.target))]
+    rows = [
+        (str(i).zfill(4), float(x[0]), int(y)) for i, (x, y) in enumerate(zip(d.data, d.target))
+    ]
     header = ["id", "measurement", "label"]
     writecsv(path / "input.csv", header, rows)
     with sqlite3.connect(path / "data.db") as db:
@@ -95,7 +97,9 @@ for name, get, method in [
         h = (
             12
             / (len(vals) * (len(vals) + 1))
-            * sum(ranks[d.target == j].sum() ** 2 / (d.target == j).sum() for j in np.unique(d.target))
+            * sum(
+                ranks[d.target == j].sum() ** 2 / (d.target == j).sum() for j in np.unique(d.target)
+            )
             - 3 * (len(vals) + 1)
         ) / stats.tiecorrect(ranks)
         close(h, r["omnibus"]["H"])
@@ -110,7 +114,10 @@ for name, get, method in [
     print(name, "passed", len(rows))
     if name == "iris":
         r2 = run(path / "out/plan.json", path / "replay")
-        assert parse(path / "out/stats.json")["omnibus"] == parse(path / "replay/stats.json")["omnibus"]
+        assert (
+            parse(path / "out/stats.json")["omnibus"]
+            == parse(path / "replay/stats.json")["omnibus"]
+        )
 print("PASS time", time.perf_counter() - t0)
 
 

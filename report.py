@@ -13,9 +13,11 @@ def ci(bounds):
     return "不可估计" if bounds is None else "[" + ", ".join(map(fmt, bounds)) + "]"
 
 
-def probability(value):
+def probability(value, cutoff=None):
     if value is None:
         return "不可估计"
+    if cutoff is not None and value != cutoff and fmt(value) == fmt(cutoff):
+        return "= " + repr(float(value))
     return "在当前数值精度下返回零，须核查尾概率或退化情形" if value == 0 else "= " + fmt(value)
 
 
@@ -54,6 +56,13 @@ def render(out, plan, r, sensitivity=None):
         f"组内 IQR 标记 {flow['flagged_retained']} 条，保留在主分析中。",
         "",
     ]
+    if "x_origin" in r:
+        lines += [
+            f"为保护读数与中心化精度，先按十进制从 {safe(plan['x'])} 减去 "
+            f"{safe(r['x_origin'])} {safe(plan['x_unit'])}。横轴、x 与 x_summary 均为相对值，"
+            "原值保存在账本 raw. 列。平移不改变秩或斜率，若拟合直线，截距对应原始 x 等于该原点时的预测值。",
+            "",
+        ]
     if flow["first_reason"]:
         lines += (
             ["|互斥首因|行数|", "|---|---:|"]
@@ -79,6 +88,8 @@ def render(out, plan, r, sensitivity=None):
         groups.append(("配对差值", r["differences"]))
         lines += [
             f"分析单位为 {r['differences']['n']} 个完整配对，差值 IQR 标记 {flow['flagged_difference_pairs']} 对。",
+            f"两次测量的合并均值为 {fmt(r['overall']['mean'])} {safe(unit)}。"
+            f"按每对的平均值计算 {coverage} 区间 {ci(r['overall']['mean_t_ci'])}，与配对差值的区间分开解读。",
             "",
         ]
     if "association" in r and "residuals" in r["association"]:
@@ -128,12 +139,13 @@ def render(out, plan, r, sensitivity=None):
         o = r["omnibus"]
         if "F" in o:
             text = (
-                f"{o['test']}，F({o['df1']}, {fmt(o['df2'])}) = {fmt(o['F'])}，p {probability(o['p'])}。"
+                f"{o['test']}，F({o['df1']}, {fmt(o['df2'])}) = {fmt(o['F'])}，p {probability(o['p'], r['alpha'])}。"
                 f"描述性 η² = {fmt(o['eta2_descriptive'])}，{coverage} 组内重抽区间 {ci(o['eta2_boot']['ci'])}。"
+                "边界附近百分位覆盖不可靠，不能据此判定均值有差异。"
             )
         else:
             text = (
-                f"Kruskal–Wallis H({o['df']}) = {fmt(o['H'])}，{o['p_method']} p {probability(o['p'])}。"
+                f"Kruskal–Wallis H({o['df']}) = {fmt(o['H'])}，{o['p_method']} p {probability(o['p'], r['alpha'])}。"
                 f"秩 η²_H = {fmt(o['rank_eta2_H'])}，{coverage} 重抽区间 {ci(o['rank_eta2_boot']['ci'])}。"
             )
         card("omnibus", text + "总体检验本身不能定位具体组对。")
@@ -156,49 +168,84 @@ def render(out, plan, r, sensitivity=None):
                 f"{label}，{c['test']} U = {fmt(c['U'])}，Cliff δ = {fmt(c['cliffs_delta'])}，"
                 f"{coverage} 重抽区间 {ci(c['delta_boot']['ci'])}。"
             )
-            practical = "秩效应反映随机优势，不能直接读成中位数差。"
+            practical = "Cliff δ 是第一组大于第二组的概率减去小于的概率，不能直接读成中位数差。置换检验要求原假设下可交换。"
+            if c["delta_boot"]["ci"] is None:
+                practical += "有效重抽不足或分位点退化，不能据此声称效应没有不确定性。"
         if plan.get("family_member"):
-            text += f"原始 p {probability(c['p'])}。预定跨终点检验以研究级汇总为准。" + practical
+            text += (
+                f"原始 p {probability(c['p'], r['alpha'])}。预定跨终点检验以研究级汇总为准。"
+                + practical
+            )
         else:
             text += (
-                f"原始 p {probability(c['p'])}，本终点内 Holm p {probability(c['p_holm'])}。" + practical
+                f"原始 p {probability(c['p'], r['alpha'])}，本终点内 Holm p {probability(c['p_holm'], r['alpha'])}。"
+                f"按调整后 p {'≤' if plan.get('reject_if', '<=') == '<=' else '＜'} {r['alpha']:g} 的规则，{'拒绝' if c['reject_holm'] else '未拒绝'}原假设。"
+                + practical
             )
         card("contrasts/" + str(i), text)
     if r.get("contrasts"):
-        lines += ["若预定检验族跨终点，最终判断以 family.json 为准。本页的点态区间不代表同时覆盖。", ""]
+        lines += [
+            "若预定检验族跨终点，最终判断以 family.json 为准。本页的点态区间不代表同时覆盖。",
+            "",
+        ]
     if "association" in r:
         a = r["association"]
         if "rho" in a:
-            text = f"Spearman ρ = {fmt(a['rho'])}，{coverage} 成对重抽区间 {ci(a['rho_boot']['ci'])}，{a['p_method']} 双侧 p {probability(a['p'])}。"
+            text = f"Spearman ρ = {fmt(a['rho'])}，{coverage} 成对重抽区间 {ci(a['rho_boot']['ci'])}，{a['p_method']} 双侧 p {probability(a['p'], r['alpha'])}。"
         else:
             text = (
                 f"Pearson r = {fmt(a['r'])}，{coverage} Fisher 区间 {ci(a['fisher_r_ci'])}，R² = {fmt(a['r2'])}。"
                 f"简单线性斜率 {fmt(a['slope'])} {unit}/({plan['x_unit']})，{coverage} CI {ci(a['slope_ci'])}，"
-                f"t({a['df']}) = {fmt(a['t'])}，p {probability(a['p'])}。"
+                f"t({a['df']}) = {fmt(a['t'])}，p {probability(a['p'], r['alpha'])}。"
             )
         card("association", text + "关联本身不证明因果。")
     if sensitivity:
         lines += ["## 探索性重算", ""]
         for rule, a in sensitivity.items():
-            lines += [f"**{rule}** · {a['status']}，涉及 {len(a['dropped_records'])} 条排除记录。"]
+            lines += [
+                f"**{rule}** · {a['status']}，相对主分析移除 {len(a['dropped_records'])} 条，"
+                f"重新纳入 {len(a['restored_records'])} 条。"
+            ]
+            if rule == "collapse":
+                lines += ["从原始记录重做去重和匹配。仅在证据支持导出重放时解释此结果。"]
+            if a.get("reason"):
+                lines.append(safe(a["reason"]))
+            lines.extend("- " + safe(x) for x in a.get("issues", []))
+            if a.get("changes"):
+                lines += [
+                    "- 重算改变了方向或原始检验判断。须说明结果对规则的依赖，不得据此改选主分析。"
+                ]
+                lines.extend("  - " + safe(x) for x in a["changes"])
             for val in a.get("contrasts", []):
                 value = val.get("mean_diff", val.get("cliffs_delta"))
                 interval = val.get("ci", val.get("delta_boot", {}).get("ci"))
                 lines += [
-                    f"- {safe(val['first'])} 对 {safe(val['second'])}，n={val['n1']}、{val['n2']}，估计 {fmt(value)}，点态区间 {ci(interval)}，原始 p {probability(val['p'])}。"
+                    f"- {safe(val['first'])} 对 {safe(val['second'])}，n={val['n1']}、{val['n2']}，估计 {fmt(value)}，点态区间 {ci(interval)}，原始 p {probability(val['p'], r['alpha'])}。"
                 ]
             if "omnibus" in a:
-                lines += [f"- 总体检验原始 p {probability(a['omnibus']['p'])}。"]
+                lines += [f"- 总体检验原始 p {probability(a['omnibus']['p'], r['alpha'])}。"]
             if "association" in a:
                 v = a["association"]
+                if plan["method"] == "pearson":
+                    metric, value, interval = "Pearson r", v["r"], v["fisher_r_ci"]
+                elif plan["method"] == "spearman":
+                    metric, value, interval = "Spearman ρ", v["rho"], v["rho_boot"]["ci"]
+                else:
+                    metric, value, interval = (
+                        f"斜率 {unit}/({plan['x_unit']})",
+                        v["slope"],
+                        v["slope_ci"],
+                    )
                 lines += [
-                    f"- 关联估计（斜率或 ρ）{fmt(v.get('slope', v.get('rho')))}，原始 p {probability(v['p'])}。"
+                    f"- {safe(metric)} = {fmt(value)}，点态区间 {ci(interval)}，原始 p {probability(v['p'], r['alpha'])}。"
                 ]
             lines += [""]
     lines += ["## 复核", ""] + ["- " + safe(x) for x in r["issues"] + r["warnings"]]
     lines += [
         "",
-        "[观测与估计](figure.png) · [账本](ledger.csv) · [分析计划](plan.json) · [完整统计](stats.json)",
+        "[观测与估计](figure.png) · [可编辑矢量图](figure.svg) · [图注](figure.caption.md) · [绘图数据](figure.data.json) · [图形核查](figure.qa.json)",
+        "",
+        "[账本](ledger.csv) · [分析计划](plan.json) · [完整统计](stats.json)",
     ]
     if (out / "diagnostics.png").exists():
         lines += ["", "[分布诊断](diagnostics.png)"]

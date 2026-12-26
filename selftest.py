@@ -13,7 +13,163 @@ from evidence import clean, read, reconcile, save
 from run import run, validate
 
 
+def edgecases():
+    from adjusted import fit
+    from estimates import regression
+    from run import sensitivity
+    from check import same, shape
+
+    def must_fail(fn, *args):
+        try:
+            fn(*args)
+        except ValueError:
+            return
+        raise AssertionError("Unexpected acceptance: " + fn.__name__)
+
+    for n, b in [(9, 17), (21, 5)]:
+        x = np.arange(n, dtype=float)
+        p = {"method": "ols", "alpha": 0.05}
+        exact = regression(x, 3 + b * x, p)
+        close(exact["slope"], b)
+        require(exact["p"] is None and exact["se"] is None, "Perfect-fit inference leaked")
+        noisy = regression(x, 3 + b * x + 0.01 * (-1) ** x, p)
+        require(noisy["se"] > 0, "Real variation was suppressed")
+    x = np.tile([-1, 0, 0, 1], 4)[:, None]
+    y = np.tile([2, 1, 5, 4], 4)
+    m, _ = fit(x, y, ["x"], cov="HC3")
+    require(m["coefficients"][1]["p"] is None and m["coefficients"][0]["se"] > 0, "HC3 zero score")
+    m, _ = fit(x, y + np.repeat(np.arange(4) * 0.01, 4), ["x"], cov="HC3")
+    require(m["coefficients"][1]["se"] > 0, "HC3 variation suppressed")
+    fields = ["sample", "v"]
+    data = [{"sample": k, "v": j} for j, k in enumerate([6, "6", "06", 7])]
+    p = dict(y="v", key=["sample"], duplicates="collapse")
+    must_fail(clean, fields, data, p)
+    for kind, n in [("text", 2), ("integer", 1)]:
+        log = clean(fields, data, dict(p, id_rules={"sample": kind}))
+        require(sum(e["used"] for e in log) == n, "Wrong identifier collision rule")
+    p = dict(
+        y="v",
+        pair="id",
+        group="g",
+        levels=["b", "a"],
+        duplicates="retain",
+        method="paired",
+        sensitivity=["collapse"],
+        alpha=0.05,
+        B=200,
+    )
+    rows = [
+        dict(id=str(j), g=g, v=str(j + (v if g == "b" else 0)))
+        for j, v in enumerate([1, 2, 1, 2, 1, 2, -12])
+        for g in ["b", "a"]
+    ]
+    rows.append(rows[-1])
+    names = list(rows[0])
+    log = clean(names, rows, p)
+    r = {"issues": []}
+    analyze(log, p, r)
+    close(r["contrasts"][0]["mean_diff"], 1.5)
+    require(r["overall"]["n_units"] == 6, "Independent sample size must count pairs")
+    with tempfile.TemporaryDirectory() as d:
+        sensitivity(log, p, r, Path(d), names, rows)
+        alt = parse(Path(d) / "sensitivity.json")["collapse"]
+        close(alt["contrasts"][0]["mean_diff"], -3 / 7)
+        require(alt["restored_records"] == [13, 14], "Missed recovered pair")
+    rank = {}
+    analyze(
+        [dict(y=j, group=str(j // 5), record=j + 1, used=True) for j in range(10)],
+        dict(method="mannwhitney", alpha=0.05, B=200),
+        rank,
+    )
+    close(rank["contrasts"][0]["p"], 2 / 252)
+    require(rank["contrasts"][0]["delta_boot"]["ci"] is None, "Boundary bootstrap")
+    require(not same(1, True) and same(1, 1.0), "JSON identity")
+    must_fail(shape, [1, 1.0], {"uniqueItems": True, "type": "array"}, "array")
+    shape([True, 1], {"uniqueItems": True, "type": "array"}, "array")
+    must_fail(shape, {}, {"type": "object", "required": ["id"]}, "object")
+    stamps = [10**18 + d for d in (0, 50, 100, 150, 200, 250, 300, 10_000_000)]
+    scores = [2, 1, 5, 4, 8, 6, 3, 7]
+    raw = [dict(clock=str(x), y=str(y)) for x, y in zip(stamps, scores)]
+    p = dict(method="spearman", x="clock", y="y", duplicates="retain", alpha=0.05, B=200)
+    values = clean(["clock", "y"], raw, p)
+    result = {}
+    analyze(values, p, result)
+    require(result["x_summary"]["distinct"] == 8, "Precision collision in timestamp ranks")
+    close(result["association"]["p"], 4636 / 40320)
+    translated = clean(["clock", "y"], raw, dict(p, method="ols"))
+    require(translated[0]["x_origin"] == str(10**18), "Clock shift not recorded")
+    from probabilities import corrected, mw_counts, rejected
+
+    ps = [
+        dict(p=a / b, p_ratio=[a, b])
+        for a, b in (mw_counts(4, 4, 0), mw_counts(3, 3, 0), mw_counts(3, 3, 9))
+    ]
+    q = corrected(ps, "bh")
+    require([float(x) for x in q] == [3 / 35, 0.1, 0.1], "BH boundary rounding")
+    require(all(rejected(x, {"alpha": 0.1}) for x in q), "Inclusive rejection rule")
+    require(
+        [rejected(x, {"alpha": 0.1, "reject_if": "<"}) for x in q] == [True, False, False],
+        "Strict comparison",
+    )
+    require(not rejected(math.nextafter(0.1, 1), {"alpha": 0.1}), "False rejection above alpha")
+    observed = np.array([82, 142, 149, 70, 70, 108, 75, 60, 59, 61], float)
+    fit_clock = regression(
+        np.array([10**18 + 640 * i for i in range(10)], float),
+        observed,
+        dict(alpha=0.05, method="ols"),
+    )
+    close(fit_clock["slope"], -581 / 52800)
+    close(fit_clock["p"], 0.049929590225076204)
+
+
+def precision_and_plot_tests():
+    from decimal import Decimal
+    from figuredata import pvalue, label_id, slope_unit
+    from scipy.stats import ttest_1samp
+
+    require(pvalue(0.050003, 0.05) == "= 0.050003", "Rounding crossed alpha")
+    require(pvalue(math.nextafter(0.05, 1.0), 0.05).startswith(">"), "One-ULP direction lost")
+    require(label_id("样品  A") == label_id("样品 A"), "Ambiguous labels")
+    require(slope_unit({"unit": "mg", "x_unit": "m/s"}) == "mg/(m/s)", "Lost unit grouping")
+    offsets = [-719, -223, 272, 768, 1264, 1760, 2255, 2751]
+    ref = ttest_1samp([x / 1e6 for x in offsets], 0)
+    for base in (0, 10**12):
+        for first, second, sign in (("B", "A", 1), ("A", "B", -1)):
+            rows = [
+                dict(
+                    id=str(i),
+                    arm=k,
+                    reading=str(
+                        Decimal(base + 10**10 * i)
+                        + (Decimal(x) / 10**6 if k == "B" else Decimal(0))
+                    ),
+                )
+                for i, x in enumerate(offsets)
+                for k in ("A", "B")
+            ]
+            plan = dict(
+                method="paired",
+                alpha=0.05,
+                seed=1729,
+                B=200,
+                y="reading",
+                pair="id",
+                group="arm",
+                levels=[first, second],
+                duplicates="collapse",
+            )
+            log = clean(list(rows[0]), rows, plan)
+            found = {}
+            analyze(log, plan, found)
+            test = found["contrasts"][0]
+            close(test["t"], sign * ref.statistic)
+            close(test["p"], ref.pvalue)
+            require(test["reject_holm"], "Translation changed decision")
+
+
 def test(root):
+    edgecases()
+    precision_and_plot_tests()
     sample = Path(__file__).resolve().parent / "example"
     r = run(sample / "plan.json", root / "demo")
     verify(root / "demo")
@@ -34,21 +190,27 @@ def test(root):
     spec = {"table": "demo", "numeric": ["value"]}
     with sqlite3.connect(dbfile) as db:
         db.execute("CREATE TABLE demo(specimen TEXT,arm TEXT,value REAL)")
-        db.executemany("INSERT INTO demo VALUES(?,?,?)", [tuple(row.values()) for row in rows[::-1]])
+        db.executemany(
+            "INSERT INTO demo VALUES(?,?,?)", [tuple(row.values()) for row in rows[::-1]]
+        )
         db.commit()
         require(
-            reconcile(fields, rows, dbfile, spec, {""})["equal_on_projection"], "Order should not matter"
+            reconcile(fields, rows, dbfile, spec, {""})["equal_on_projection"],
+            "Order should not matter",
         )
         db.execute("UPDATE demo SET specimen='changed' WHERE specimen='b02'")
         db.commit()
         m = reconcile(fields, rows, dbfile, spec, {""})
         require(
-            not m["equal_on_projection"] and m["source_only_records"] == [8], "Missed equal-count change"
+            not m["equal_on_projection"] and m["source_only_records"] == [8],
+            "Missed equal-count change",
         )
     p = parse(sample / "plan.json")
     conflict = clean(fields, rows + [dict(rows[0], value="777")], p)
     require(
-        not any(e["used"] for e, row in zip(conflict, rows + [rows[0]]) if row["specimen"] == "a01"),
+        not any(
+            e["used"] for e, row in zip(conflict, rows + [rows[0]]) if row["specimen"] == "a01"
+        ),
         "Key conflict leaked",
     )
     p = dict(
@@ -115,7 +277,8 @@ def test(root):
         raise AssertionError("Degenerate cluster covariance accepted")
     for end, flag in [(0.9, False), (0.9000001, True)]:
         boundary = [
-            dict(group="all", record=i, y=x, used=True) for i, x in enumerate([0.4, 0.4, 0.5, 0.6, end])
+            dict(group="all", record=i, y=x, used=True)
+            for i, x in enumerate([0.4, 0.4, 0.5, 0.6, end])
         ]
         analyze(boundary, dict(method="describe", alpha=0.05), {})
         require(boundary[-1]["flag_iqr"] == flag, "Incorrect strict fence comparison")
