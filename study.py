@@ -58,6 +58,7 @@ def study(casefile, planfile, out):
         "recheck",
         "family",
         "study",
+        "partial",
         "report",
         "adjusted",
     ):
@@ -152,6 +153,7 @@ def study(casefile, planfile, out):
         states.add(tracker["family"]["status"])
     if not states - {"computed", "review"} and "family_error" not in tracker:
         tracker["status"] = "review" if "review" in states else "computed"
+    if set(replay["analyses"]) == set(jobs):
         save(out / "replay.json", replay)
     save(out / "index.json", tracker)
     return tracker

@@ -42,6 +42,14 @@ solve 和 run 自动生成 READ_FIRST.txt，集中显示任务问题、复核原
 |推断|estimate、pointwise_ci、p_raw、p_adjusted、reject、summary。p_adjusted 只在校正时存在。bonferroni_ci 适用于提供该同时区间的终点内或跨指标 t 估计。summary 为中文定式结论，包含方向、区间、判决和适用限制。|
 |方法细节|按估计类型选 first、second、test、df、df1、df2、t、se、U、H、F、mean_diff、hedges_g、dz、cliffs_delta、r、r2、rho、slope、intercept、fisher_r_ci、slope_ci、eta2_descriptive、rank_eta2_H。重抽区间可用 hedges_g_boot_ci、dz_boot_ci、delta_boot_ci、rho_boot_ci、eta2_boot_ci、rank_eta2_boot_ci。|
 
+## 将概率和判决交给同一个估计目标
+
+例如要求“两个指标一起做 Holm 校正，另列原始概率”，可在同一声明中写 `"scope":"family","adjust":"holm","m":2,"fields":{"/raw_p":"p_raw","/p_holm":"p","/reject":"reject"}`。角色 `p` 在 raw 范围取原始概率，在 within 或 family 范围取校正概率。两种值都要时也可显式使用 p_raw 与 p_adjusted。可按契约选 alpha、reject_if、scope，校正时可另选 adjust、m。原始值、判决及其实际范围写入 result.sources.json 的 assessment.fields 中各项的 inference。
+
+核验按选定比较从完整检验族重算概率和判决，与声明和实际答卷核对。校验器会读取 case.json 的问题文字和字段说明，检查明确的校正要求、阈值、比较数及方法。字段名只是线索。多问的不同阈值、只在附件出现的规则或无法分辨的自由文本，需要对照原文。待核不能作为无误结论。核对统计数值时保留未舍入精度。
+
+同一批观测的不同来源先按 compare 核验列映射，再比较纳入记录的多重集、各配对的实际组成、指标及分组方向。若原始列已更名，要明确 map 并保留主键。切勿将同一效应在两个镜像中的结果各加一次。源关系不明、别名缺失、编码不一致或不同批次恰好完全相同时，先按字典查样本身份和来源。禁止仅凭 p 值相同删除独立指标。
+
 ## 组装和人工复核
 
 - `solve` 仅需原题、计划和全新目录。混合模板用 `deliver.py run CASE STUDY TEMPLATE NEW`。省略已声明的字段，程序会填入证据。已填值与角色冲突、引用错终点、自由改写受控 summary 均会停止。定式结论需翻译或自由表述时，用独立未映射字段或按题要求写专用代码，复核后保存记录。不能把手写文字当作机器已经验证的语义。

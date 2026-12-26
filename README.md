@@ -1,4 +1,4 @@
-# AuditStats 2.3 · 可复核的科研统计
+# AuditStats 2.4 · 可复核的科研统计
 
 run.py 处理单个终点，study.py 编排多个终点并可跨指标校正。把输入、统计计划、逐条去留、估计、图形和重跑工具放在同一目录。适合小到中型的平面观测表、单表 SQLite 和同源镜像核对。多表连接、多层随机效应、复杂抽样等可按 [SKILL.md](SKILL.md) 编排，需另写案例代码；本工具不做实验设计、样本量估算或论文代写。
 
@@ -46,6 +46,16 @@ python -B recheck.py demo --source example/measure.csv
 ```
 
 重算使用归档目录里的原始快照和当前可信安装的分析代码。校验分母、清洗账本、配对、统计、主图数据、可见文字与文件差异。图文件字节有差异时返回 3，可能与字体、渲染器或版本不同有关。与外部留存的清单摘要核对可识别整套材料的替换。输入、计划、脚本、输出清单全部自报时，仅能证明内部一致。重复同一算法无法发现所有方法错误，请另外手算或使用独立实现交叉核对。不要运行来源不可信的归档代码。
+
+## 交付与未完成项
+
+[运行边界示例](verify_example.py)可用 `python -B verify_example.py demo-controls` 复算两个指标的 Holm 判决，验证镜像重复、错填概率和次项恒定的处理。申报失败项时优先在 answers 显式声明对应的每一个可空统计字段。未映射的数字不能在部分交付中代替检验结果。旧模板仅当一个失败项对应唯一剩余的可空数值或布尔空位且其他数值均有独立声明时，才可按排除法关联，必须复核 partial.json 的 null_by_run 和 inferred_by_elimination。空白备注不代表检验失败。
+
+`deliver.py solve CASE STUDY NEW --publish FINAL` 或 `deliver.py run CASE STUDY TEMPLATE NEW --publish FINAL` 先在新目录 NEW 计算。核验文件后将相对路径原样转移到空目录 FINAL，最后写答卷并从 FINAL 重查。须使用两个独立目录。也可用 `deliver.py publish NEW FINAL` 单独移交。若 FINAL 已有文件，请先核实归属，保留旧版，另选空目录。实际任务须确认最终要求的位置有可读的 result.json 和所有引用。另写说明或人工校订时不要把已变更目录称作原始核验快照。
+
+- 交付返回 0 后仍须读 READ_FIRST.txt。状态 review 表示含需人工确认的部分。检查命令加 `--strict` 时，review 和 partial 都返回 4。
+- 若某项统计计算失败、独立项仍有证据，且相应字段明确允许空值，例如 `{"type":["number","null"]}`，请按上文声明失败项。程序核查失败记录和存留结果，生成 partial.json、result.json 和来源清单，标记 partial，交付返回 2。不要让 shell 在读取报告前因非零状态退出。核实每个空值的归属及其统计含义，不可用零或“不显著”替换。若需要自定义关联、指定图形或特别的空值编码，请按题意补充。
+- 无法证实的结构、缺少必要输入、约定不可空、校正族中存在失败或重复假设时，不自动发布不可靠的答卷。查工作区 index.json、partial.json、execution.log 及各项的 error.log。保留已证实的独立结果，按原题允许的方式单列未完成处。不得删除失败成员来缩小校正族。
 
 ## 单命令执行与复跑
 
@@ -115,7 +125,7 @@ HC3 对每个系数单独检查影响贡献量级。模型有残差时，某一�
 
 混合引用原分析和调整模型时，须在模板中绑定每个模型真正依赖的父分析。例如主分析在 analysis/main 下，可在契约允许的证据栏用 `{"$file":"analysis/main/stats.json"}`，或直接提取其中的数值。只交付模型时也保留完整父目录。adjusted.json 的 source_directory 从模型目录相对定位父目录，两个目录均须在输出树内，一同归档。重新组装或复核时会检查父分析清单和模型文件。跨版本不要手工挪用旧模型，重新拟合并重建来源表。
 
-`assemble.py` 接收原 case、按其契约写的模板和目标 result.json。模板与目标结构相同，`{"$from":"demo/stats.json#/contrasts/0/ci"}` 从结果目录内的文件提取完整节点，`#` 后为 JSON Pointer（键中的 / 写 ~1，~ 写 ~0）。另有两类绑定。`{"$file":"demo/figure.png"}` 检查输出目录内非空文件并返回路径。`{"$text":["差值 ",{"$from":"demo/stats.json#/contrasts/0/mean_diff","digits":4}," mm"]}` 生成动态句子，digits 为浮点有效数字。原值需作数值交付时使用 $from，不要先格式化。其余内容原样保留。脚本补入 case_id，对 stats.json、profile.json、plan.json、findings.json 和 sensitivity.json 先验证整个运行目录的摘要和数值恒等式，再核对案例与状态，校验常见契约后原子替换结果，另写 result.sources.json 记录各目标路径、证据路径和哈希。family.json 首次绑定会重算，需科学 Python。附带本版来源表时 check.py 还核对结果和已绑定文件的摘要，并沿 JSON Pointer 回查实际数值、插值的文字及文件路径。请使用与生成时相同版本的核验程序。自编 JSON 或文字的语义、判断与手工路径仍须逐项审核。review 仍需人工解释，partial 需按原契约另行编码。示例契约只说明接口，正式案例不得沿用示例字段或结论。
+`assemble.py` 接收原 case、按其契约写的模板和目标 result.json。模板与目标结构相同，`{"$from":"demo/stats.json#/contrasts/0/ci"}` 从结果目录内的文件提取完整节点，`#` 后为 JSON Pointer（键中的 / 写 ~1，~ 写 ~0）。另有两类绑定。`{"$file":"demo/figure.png"}` 检查输出目录内非空文件并返回路径。`{"$text":["差值 ",{"$from":"demo/stats.json#/contrasts/0/mean_diff","digits":4}," mm"]}` 生成动态句子，digits 为浮点有效数字。原值需作数值交付时使用 $from，不要先格式化。其余内容原样保留。脚本补入 case_id，对 stats.json、profile.json、plan.json、findings.json 和 sensitivity.json 先验证整个运行目录的摘要和数值恒等式，再核对案例与状态，校验常见契约后原子替换结果，另写 result.sources.json 记录各目标路径、证据路径和哈希。family.json 首次绑定会重算，需科学 Python。附带本版来源表时 check.py 还核对结果和已绑定文件的摘要，并沿 JSON Pointer 回查实际数值、插值的文字及文件路径。请使用与生成时相同版本的核验程序。自编 JSON 或文字的语义、判断与手工路径仍须逐项审核。review 仍需人工解释，partial 按上文可空条件处理，其余按原契约另行编码。示例契约只说明接口，正式案例不得沿用示例字段或结论。
 
 检查器能验证常见字段映射、必填列表、类型、枚举、常量、数组唯一性、长度与数值上下限。布尔与数字有别，数值 1 与 1.0 相等。保留全部题定顶层键。对组合模式、引用、格式、模式表达式和自由文字约束另作核验，随案例保存断言。不要把形状检查通过当成语义正确。
 

@@ -30,6 +30,8 @@ def reading_note(root, assessment, status):
         if status == "review"
         else "核对完成 · 请确认题意与研究设计"
     )
+    if status == "partial":
+        first = "部分交付 · 独立结果已保留。空值无法估计，不代表零或不显著。详见 partial.json"
     lines = [first, "案例 " + quoted(case["case_id"]), ""]
     for k in ("question", "instructions"):
         if case.get(k):
@@ -40,6 +42,9 @@ def reading_note(root, assessment, status):
     for name in parse(root / "index.json")["runs"]:
         r = parse(root / name / "stats.json")
         f = r["flow"]
+        if r["status"] == "partial":
+            lines += ["", f"【{name}】 无法估计，见 {name}/error.log", *r["issues"]]
+            continue
         lines += [
             "",
             f"【{name}】 {r['method']}    见 {name}/report.md",
@@ -124,7 +129,7 @@ def check(root):
     )
     require(not drift, "Delivery changed: " + str(drift[:8]))
     index = parse(root / "index.json")
-    require(index["status"] in ("computed", "review"), "Study incomplete")
+    require(index["status"] in ("computed", "review", "partial"), "Study incomplete")
     require(same(index["case_id"], tag["case_id"]), "Wrong delivery")
     require(index["case_sha256"] == files["case.json"], "Case changed")
     require(index["study_sha256"] == files["study.json"], "Plan changed")
@@ -134,7 +139,8 @@ def check(root):
         folder = (root / name).resolve()
         require(folder.parent == root and folder.name == name, "Invalid run directory")
         require(files[name + "/sha256.json"] == index["runs"][name]["manifest"], "Run changed")
-        verify(folder)
+        if index["runs"][name]["status"] != "partial":
+            verify(folder)
         for rel in [job["source"]] + ([job["compare"]["path"]] if job.get("compare") else []):
             require(
                 not Path(rel).is_absolute()
@@ -149,7 +155,17 @@ def check(root):
         family_check(root, spec, index)
     assessment = contract(root / "case.json", root / "result.json")
     expected = index["status"]
-    if (
+    if expected == "partial":
+        from partial import limits
+
+        require(
+            same(
+                parse(root / "partial.json"),
+                limits(root, index, parse(root / "result.json"), assessment),
+            ),
+            "Partial status or evidence changed",
+        )
+    elif (
         assessment["status"] == "review"
         or tag["view"]
         and parse(root / "overview.json")["status"] == "review"
@@ -192,7 +208,8 @@ def create(casefile, studyfile, template, dest, view=None, prepare=None):
     if view:
         parse(view)
     idx = study(casefile, studyfile, root)
-    if idx["status"] == "partial":
+    incomplete = idx["status"] == "partial"
+    if incomplete:
         problems = [
             f"{k}: {v.get('error') or v.get('issues') or v.get('status')}"
             for k, v in idx["runs"].items()
@@ -200,9 +217,28 @@ def create(casefile, studyfile, template, dest, view=None, prepare=None):
         ]
         if idx.get("family_error"):
             problems.append("family: " + idx["family_error"])
-        raise ValueError(
-            "Study incomplete. Inspect index.json and execution.log. " + " | ".join(problems)
+        from partial import eligible
+
+        save(
+            root / "partial.json",
+            dict(
+                case_id=idx["case_id"],
+                status="partial",
+                problems=problems,
+                retained=[
+                    n for n, r in idx["runs"].items() if r["status"] in ("computed", "review")
+                ],
+            ),
         )
+        try:
+            eligible(root, idx)
+        except ValueError as exc:
+            raise ValueError(
+                "Study incomplete. Inspect index.json and execution.log. " + " | ".join(problems)
+            ) from exc
+        if view:
+            print("Skipped optional overview of incomplete analyses. Inspect partial.json")
+            view = None
     for script in ("deliver.py", "overview.py", "requirements.txt"):
         shutil.copyfile(Path(__file__).with_name(script), root / "code" / script)
     if template is None:
@@ -216,12 +252,24 @@ def create(casefile, studyfile, template, dest, view=None, prepare=None):
         render(root, parse(root / "view.json"))
     if prepare:
         prepare(root)
-    assessment = assemble(root / "case.json", root / "template.json", root / "result.json")
+    if incomplete:
+        from partial import limits
+
+        candidate = root / "partial-answer.json"
+        assessment = assemble(root / "case.json", root / "template.json", candidate)
+        # Never promote a provisional file until nullability and retained evidence are checked.
+        os.replace(root / "partial-answer.sources.json", root / "result.sources.json")
+        save(root / "partial.json", limits(root, idx, parse(candidate), assessment))
+        os.replace(candidate, root / "result.json")
+    else:
+        assessment = assemble(root / "case.json", root / "template.json", root / "result.json")
     status = idx["status"]
     if assessment["status"] == "review":
         status = "review"
     if view and parse(root / "overview.json")["status"] == "review":
         status = "review"
+    if incomplete:
+        status = "partial"
     (root / READ_FIRST).write_text(reading_note(root, assessment, status), encoding="utf-8")
     tag = dict(
         case_id=idx["case_id"],
@@ -367,10 +415,51 @@ def replay(src, dest, prepare=None):
     return compare(src, dest)
 
 
+def publish(folder, destination):
+    """Copy only verified artifacts, completing the handoff with result.json. Never overwrite."""
+    src, target = Path(folder).resolve(), Path(destination)
+    require(not target.is_symlink(), "Do not publish to a symlink")
+    target = target.resolve()
+    require(
+        src != target and src not in target.parents and target not in src.parents,
+        "Use disjoint work and final directories",
+    )
+    tag = check(src)
+    target.mkdir(exist_ok=True, parents=True)
+    require(
+        not any(target.iterdir()), "Keep existing outputs. Publish into a new or empty directory."
+    )
+    paths = sorted(set(tag["files"]) - {"result.json"}) + [MANIFEST, "result.json"]
+    import tempfile
+
+    for path in paths:
+        out = target / path
+        out.parent.mkdir(exist_ok=True, parents=True)
+        if path == "result.json":
+            with tempfile.TemporaryDirectory(dir=target) as scratch:
+                temp = Path(scratch) / "candidate"
+                shutil.copyfile(src / path, temp)
+                require(tag["files"][path] == sha(temp), "Unverified result")
+                require(not out.exists() and not out.is_symlink(), "Destination changed")
+                os.replace(temp, out)
+        else:
+            with (src / path).open("rb") as original, out.open("xb") as copy:
+                shutil.copyfileobj(original, copy)
+        require(sha(src / path) == sha(out), "Copy failed for " + path)
+    require(same(tag, check(target)), "Final delivery differs from working copy")
+    print("Final result", target / "result.json", "|", tag["status"])
+    return tag
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(required=True, dest="mode")
     modes.add_parser("env")
+    transfer = modes.add_parser(
+        "publish", help="Verify, copy into a new or empty final folder, then recheck."
+    )
+    transfer.add_argument("folder")
+    transfer.add_argument("destination")
     audit = modes.add_parser("check")
     audit.add_argument("folder")
     audit.add_argument("--strict", action="store_true", help="Exit 4 if review is required.")
@@ -389,16 +478,32 @@ def main():
     build.add_argument(
         "--view", help="Optional common-axis mean contrasts. Use {} in the JSON for defaults."
     )
+    for sub in (build, solve):
+        sub.add_argument(
+            "--publish",
+            metavar="FINAL",
+            help="Verify and transfer the result and evidence to an empty final directory.",
+        )
     args = parser.parse_args()
     if args.mode == "env":
         print(sys.executable, environment())
-    elif args.mode == "solve":
-        create(args.case, args.study, None, args.new_folder, args.view)
-    elif args.mode == "run":
-        create(args.case, args.study, args.template, args.new_folder, args.view)
+    elif args.mode in ("solve", "run", "publish"):
+        if args.mode == "publish":
+            tag = publish(args.folder, args.destination)
+        else:
+            root = create(
+                args.case, args.study, getattr(args, "template", None), args.new_folder, args.view
+            )
+            tag = publish(root, args.publish) if args.publish else parse(root / MANIFEST)
+        if tag["status"] == "partial":
+            print(
+                "Partial result available. Inspect partial.json and READ_FIRST.txt.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
     elif args.mode == "check":
         tag = check(args.folder)
-        if args.strict and tag["status"] == "review":
+        if args.strict and tag["status"] != "computed":
             raise SystemExit(4)
     elif not replay(args.folder, args.new_folder):
         raise SystemExit(3)

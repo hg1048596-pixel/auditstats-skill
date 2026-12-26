@@ -1,57 +1,213 @@
 """Bind predeclared tests across outcomes, verify evidence and adjust without dropping failed tests."""
 
+import hashlib
+import json
 import sys
+from collections import Counter, defaultdict
+from decimal import Decimal
+from itertools import combinations
 from pathlib import Path
 
 from check import parse, require, same, verify
 from estimates import ci_t
 from probabilities import corrected, decision_rule, rejected
-from evidence import save, sha
+from evidence import DECIMAL, normalized, read, reconcile, save, sha
 
 
 def bh(ps):
     return list(map(float, corrected(ps, "bh")))
 
 
-def hypothesis_id(path, plan, r, node):
-    """Canonicalize the tested null, independently of directory names and observed p."""
-    from assurance import table
-    import hashlib, json
+class _Test:
+    """A checked contrast, omnibus or association and the records it actually used."""
 
-    method = plan["method"]
-    measures = [plan["y"]]
-    if plan.get("x"):
-        measures.append(plan["x"])
-        # Simple OLS slope and Pearson test the same two-sided zero association.
-        # Keep axes ordered for estimation and reporting, not for counting tests.
-        measures.sort()
-    family_type = "rank" if method in ("spearman", "kruskal", "mannwhitney") else "linear"
-    groups = sorted([node["first"], node["second"]]) if "first" in node else sorted(r["by_group"])
-    rows = [d for d in table(path / "clean.csv") if d["group"] in groups]
-    # Identify paired designs by actual membership, not key column ordering.
-    pairs = {}
-    if plan.get("pair"):
-        for d in rows:
-            pairs.setdefault(d["pair"], []).append(int(d["record"]))
-    varying_scale = (
-        sorted((int(d["record"]), d["factor"]) for d in rows)
-        if len({d["factor"] for d in rows}) > 1
-        else []
+    def __init__(self, path, plan, r, node):
+        from assurance import table
+
+        self.path, self.plan = path, plan
+        self.source = r["source"]["sha256"], plan.get("table")
+        self.comparison = r.get("comparison")
+        # Simple OLS and Pearson test the same two-sided zero association.
+        self.measures = sorted(plan[k] for k in ("x", "y") if k in plan)
+        self.kind = "rank" if plan["method"] in ("spearman", "kruskal", "mannwhitney") else "linear"
+        self.groups = (
+            sorted([node["first"], node["second"]]) if "first" in node else sorted(r["by_group"])
+        )
+        self.rows = [d for d in table(path / "clean.csv") if d["group"] in self.groups]
+        self.fields = {k[4:] for k in self.rows[0] if k.startswith("raw.")}
+        self.varying = len({d["factor"] for d in self.rows}) > 1
+
+    def identity(self):
+        """Keep the original snapshot-local ID, including actual pair membership."""
+        pairs = defaultdict(list)
+        if self.plan.get("pair"):
+            for d in self.rows:
+                pairs[d["pair"]].append(int(d["record"]))
+        identity = [
+            *self.source,
+            self.measures,
+            self.kind,
+            self.plan.get("group"),
+            self.groups,
+            sorted(sorted(g) for g in pairs.values()),
+            sorted(int(d["record"]) for d in self.rows),
+            sorted((int(d["record"]), d["factor"]) for d in self.rows) if self.varying else [],
+        ]
+        return hashlib.sha256(
+            json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
+        ).hexdigest()
+
+
+def hypothesis_id(path, plan, r, node):
+    return _Test(path, plan, r, node).identity()
+
+
+def _mirror_maps(tests):
+    """Bind aliases to a snapshot AND table. Replay projections before using their maps."""
+    links = {}
+    for t in {t.path: t for t in tests}.values():
+        p = t.plan
+        if not t.comparison:
+            continue
+        spec = p["compare"]
+        name = spec["path"]
+        require(name in parse(t.path / "sha256.json"), "Untracked comparison snapshot")
+        mirror = t.path / name
+        target = sha(mirror), spec["table"]
+        fields, data, _ = read(
+            t.path / p["source"], p.get("table"), p.get("delimiter"), p.get("encoding", "utf-8-sig")
+        )
+        actual = reconcile(fields, data, mirror, spec, set(p.get("missing", [])), p)
+        for key in ("table", "map", "numeric", "equal_on_projection", "mixed_mirror_ids"):
+            require(actual[key] == t.comparison[key], "Mirror reconciliation drift: " + key)
+        # A partial/disagreeing projection identifies column names only. Always compare
+        # the two analyses' selected records below, never infer equal samples from a map.
+        for left, right in actual["map"].items():
+            for a, b, x, y in ((t.source, target, left, right), (target, t.source, right, left)):
+                mapping = links.setdefault((a, b), {})
+                require(mapping.setdefault(x, y) == y, "Conflicting mirror aliases for " + x)
+    return links
+
+
+def _subjects(p):
+    pair = p.get("pair", [])
+    return set(p.get("key", [])) | ({pair} if isinstance(pair, str) else set(pair))
+
+
+def _sample(t, columns, convert):
+    """Unordered observations (or unordered intact pairs), preserving multiplicity."""
+    p = t.plan
+    pairs = defaultdict(list)
+    sample = Counter()
+    for row in t.rows:
+        ids = json.loads(row["id_values"]) if row["id_values"] else {}
+        values = []
+        for k, role in columns:
+            raw = row["raw." + k]
+            if role == "measure":
+                factor = row["factor"] if convert and k == p["y"] else 1
+                value = normalized(raw, factor)
+            elif role == "id":
+                value = ids.get(k, raw)
+            elif role == "numeric" and DECIMAL.fullmatch(raw.strip()):
+                value = Decimal(raw.strip())
+            elif (
+                role == "other"
+                and DECIMAL.fullmatch(raw)
+                and not (len(raw) > 1 and raw[0] == "0" and raw[1].isdigit())
+            ):
+                value = Decimal(raw)
+            else:
+                value = raw
+            values.append(value)
+        if p.get("pair"):
+            pairs[row["pair"]].append(tuple(values))
+        else:
+            sample[tuple(values)] += 1
+    # A multiset of multisets retains the association between the two group readings.
+    sample.update(frozenset(Counter(pair).items()) for pair in pairs.values())
+    return sample
+
+
+def _same_across_sources(a, b, links):
+    if (
+        a.source == b.source
+        or a.kind != b.kind
+        or a.groups != b.groups
+        or len(a.rows) != len(b.rows)
+        or bool(a.plan.get("pair")) != bool(b.plan.get("pair"))
+    ):
+        return False
+    aliases = links.get((a.source, b.source), {})
+    occupied = set(aliases.values())
+    columns = {
+        k: aliases.get(k, k)
+        for k in sorted(a.fields)
+        if (k in aliases or k not in occupied) and aliases.get(k, k) in b.fields
+    }
+    # Do not infer column aliases from equal measurements or statistics.
+    if not set(a.measures) <= set(columns) or sorted(columns[k] for k in a.measures) != b.measures:
+        return False
+    g, h = a.plan.get("group"), b.plan.get("group")
+    if (g is None) != (h is None) or columns.get(g) != h:
+        return False
+    ida, idb = _subjects(a.plan), _subjects(b.plan)
+    if not ida <= set(columns) or not idb <= set(columns.values()):
+        return False
+    # Compare the actual sample after scope/QC, not the spelling of the predicates.
+    # Without explicit identifiers use the whole matched row, not just its outcome.
+    left, right = [], []
+    for k, v in columns.items():
+        if k in a.measures:
+            role = "measure"
+        elif k in ida or v in idb:
+            role = "id"
+        elif k == g:
+            role = "text"
+        elif ida or idb:
+            # Observed subject identities, grouping and measurements already describe
+            # the selected sample. A different spelling of a filter adds no new test.
+            continue
+        elif (a.comparison and k in a.comparison.get("numeric", [])) or (
+            b.comparison and v in b.comparison.get("numeric", [])
+        ):
+            role = "numeric"
+        else:
+            role = "other"
+        left.append((k, role))
+        right.append((v, role))
+    if not (ida or idb or aliases) and len(columns) < max(len(a.fields), len(b.fields)):
+        return False
+    if _sample(a, left, True) == _sample(b, right, True):
+        return True
+    # Unit labels and a single common scale factor cannot create a second zero test.
+    return not (a.varying or b.varying) and _sample(a, left, False) == _sample(b, right, False)
+
+
+def check_nonmember(folder, plan, run, node, family):
+    """Prevent reporting an alias of a checked family member outside the family."""
+    candidate = _Test(folder, plan, run, node)
+    identity = candidate.identity()
+    message = (
+        "This hypothesis already belongs to the family. Use its original run and family scope."
     )
-    identity = [
-        r["source"]["sha256"],
-        plan.get("table"),
-        measures,
-        family_type,
-        plan.get("group"),
-        groups,
-        sorted(sorted(g) for g in pairs.values()),
-        sorted(int(d["record"]) for d in rows),
-        varying_scale,
-    ]
-    return hashlib.sha256(
-        json.dumps(identity, ensure_ascii=False, separators=(",", ":")).encode()
-    ).hexdigest()
+    tests = []
+    root = folder.parent.resolve()
+    for entry in family["results"].values():
+        require(identity != entry["hypothesis_id"], message)
+        relative, _, where = entry["source"].partition("#/")
+        path = (root / relative).resolve()
+        require(
+            root in path.parents and sha(path / "stats.json") == entry["sha256"], "Family drift"
+        )
+        r = parse(path / "stats.json")
+        obj = r
+        for part in where.split("/"):
+            obj = obj[int(part)] if isinstance(obj, list) else obj[part]
+        tests.append(_Test(path, parse(path / "plan.json"), r, obj))
+    if any(t.source != candidate.source for t in tests):
+        links = _mirror_maps(tests + [candidate])
+        require(not any(_same_across_sources(candidate, t, links) for t in tests), message)
 
 
 def evaluate(root, spec):
@@ -75,6 +231,7 @@ def evaluate(root, spec):
     seen = set()
     checked = {}
     identities = set()
+    tests = {}
     for name, ref in members.items():
         relative, sep, where = ref.partition("#/")
         path = (root / relative).resolve()
@@ -106,7 +263,8 @@ def evaluate(root, spec):
         # A renamed run, swapped group order or different comparison index does not
         # create another hypothesis. Do not identify a hypothesis by its p value.
         plan = parse(path / "plan.json")
-        identity = hypothesis_id(path, plan, r, node)
+        test = tests[name] = _Test(path, plan, r, node)
+        identity = test.identity()
         require(identity not in identities, "Repeated hypothesis across analysis aliases: " + name)
         identities.add(identity)
         p = node.get("p")
@@ -181,6 +339,14 @@ def evaluate(root, spec):
                     break
             require("estimand" in entry, "Unknown effect metric")
         rows[name] = entry
+    if len({t.source for t in tests.values()}) > 1:
+        links = _mirror_maps(tests.values())
+        for (a, left), (b, right) in combinations(tests.items(), 2):
+            require(
+                not _same_across_sources(left, right, links),
+                f"Repeated hypothesis across sources: {a}, {b}. Check sample IDs, filters and "
+                "mirror aliases. Use compare for verification and count each hypothesis once.",
+            )
     adj = corrected(rows.values(), method)
     bonf = corrected(rows.values(), "bonferroni")
     counted = all("p_ratio" in e for e in rows.values())

@@ -10,7 +10,7 @@ from pathlib import Path
 from assurance import pointer
 from check import parse, require, same, verify
 from evidence import sha
-from probabilities import rejected
+from probabilities import corrected, rejected
 from report import fmt, ci, probability, decision, simulation_note, rank_direction
 
 
@@ -190,19 +190,24 @@ def fields_for(rule, plan, run, family, folder, population_review=False):
         (k, e) for k, e in (family or {}).get("results", {}).items() if e["source"] == anchor
     ]
     if family and not members:
-        from family import hypothesis_id
+        from family import check_nonmember
 
-        other = hypothesis_id(folder, plan, run, node)
-        require(
-            not any(other == e["hypothesis_id"] for e in family["results"].values()),
-            "This hypothesis already belongs to the family. Use its original run and family scope.",
-        )
+        check_nonmember(folder, plan, run, node, family)
     scope = rule["scope"]
     require((scope == "family") == bool(members), "Check family membership and scope: " + anchor)
     review = run["status"] == "review"
     family_ref = None
     if scope == "family":
+        require(len(members) == 1, "Non-unique family member")
         member, e = members[0]
+        require(
+            family["alpha"] == alpha and family["reject_if"] == run["reject_if"],
+            "Family alpha or equality rule conflicts with analysis evidence",
+        )
+        require(
+            same(e["p"], raw) and same(e.get("p_ratio"), node.get("p_ratio")),
+            "Family raw probability differs from selected analysis",
+        )
         require(
             rule["adjust"] == family["adjust"] and rule["m"] == family["m"],
             "Wrong family method or size",
@@ -210,7 +215,13 @@ def fields_for(rule, plan, run, family, folder, population_review=False):
         if "member" in rule:
             require(rule["member"] == member, "Wrong family member")
         family_ref = "family.json#/results/" + escaped(member)
-        adjusted, reject = e["adjusted_p"], e["reject"]
+        rows = family["results"]
+        exact = corrected(rows.values(), family["adjust"])[list(rows).index(member)]
+        adjusted, reject = float(exact), rejected(exact, family)
+        require(
+            same(e["adjusted_p"], adjusted) and e["reject"] is reject,
+            "Family adjusted probability or decision mismatch",
+        )
         origins = [family_ref + "/adjusted_p", family_ref + "/reject"]
         method_name = {"holm": "Holm", "bh": "BH", "bonferroni": "Bonferroni"}[family["adjust"]]
         label = f"跨指标 {method_name}（m={family['m']}）"
@@ -223,7 +234,12 @@ def fields_for(rule, plan, run, family, folder, population_review=False):
             "p_holm" in node and rule["adjust"] == "holm" and rule["m"] == len(run["contrasts"]),
             "Check within-outcome comparisons and Holm scope",
         )
-        adjusted, reject = node["p_holm"], node["reject_holm"]
+        exact = corrected(run["contrasts"], "holm")[int(key.split("/")[1])]
+        adjusted, reject = float(exact), rejected(exact, run)
+        require(
+            same(node["p_holm"], adjusted) and node["reject_holm"] is reject,
+            "Within-outcome adjusted probability or decision mismatch",
+        )
         origins = [source + "/p_holm", source + "/reject_holm"]
         label = f"终点内 Holm（m={rule['m']}）"
         convention = run["reject_if"]
@@ -239,6 +255,13 @@ def fields_for(rule, plan, run, family, folder, population_review=False):
         label = "未校正"
         convention = run["reject_if"]
     require(rule.get("reject_if", "<=") == convention, "Wrong equality rule")
+    add("scope", scope)
+    meta = "family.json#/" if family_ref else base
+    add("alpha", alpha, meta + "alpha")
+    add("reject_if", convention, meta + "reject_if")
+    if scope != "raw":
+        for k in ("adjust", "m"):
+            add(k, rule[k], *([meta + k] if family_ref else []))
     add("reject", reject, origins[1] if scope != "raw" else source)
     if scope != "raw":
         add("p_adjusted", adjusted, origins[0])
@@ -424,6 +447,217 @@ def population_check(spec, plan, run, warnings):
     return population
 
 
+def field_schema(schema, path):
+    """Follow the original result contract, including list-style fields and array items."""
+    for key in parts(path):
+        if isinstance(schema, dict):
+            if isinstance(schema.get("properties"), dict):
+                schema = schema["properties"]
+            elif key.isdecimal() and "items" in schema:
+                schema = schema["items"]
+                continue
+            else:
+                for k in ("required_fields", "fields", "required"):
+                    if isinstance(schema.get(k), list):
+                        schema = schema[k]
+                        break
+        if isinstance(schema, list):
+            schema = {f.get("name", f.get("key")) if isinstance(f, dict) else f: f for f in schema}
+        if not isinstance(schema, dict) or key not in schema:
+            return None
+        schema = schema[key]
+    return schema
+
+
+def cues(text):
+    """Hints only. A method mentioned in the question need not govern every endpoint."""
+    s = re.sub(r"[_-]", " ", text.casefold())
+    s = re.sub(r"(?<=[a-z])(?=[\u4e00-\u9fff])|(?<=[\u4e00-\u9fff])(?=[a-z])", " ", s)
+    s = re.sub(
+        r"\braw\s+(?:data|file|measurement|records?|counts?)\b|原始(?:记录|数据|文件|读数|表格)",
+        " ",
+        s,
+    )
+    methods = {
+        k
+        for k, token in (
+            ("holm", r"\bholm\b|霍尔姆"),
+            ("bh", r"\bbh\b|benjamini\s+hochberg"),
+            ("bonferroni", r"\bbonferroni\b|邦费罗尼"),
+        )
+        if re.search(token, s)
+    }
+    # Resolve temporal modifiers before searching for a correction method.
+    # "p before Holm adjustment" may legitimately accompany the adjusted decision.
+    method = r"(?:holm|bh|bonferroni|霍尔姆|邦费罗尼)"
+    s = re.sub(
+        rf"(?:{method}\s*)?(?:校正|调整|修正)(?:之)?前(?!后)|"
+        rf"(?:在\s*)?(?:未|不|无)(?:经|做|作|进行|经过)?\s*(?:{method}\s*)?(?:校正|调整|修正)|"
+        rf"\b(?:before|prior\s+to|pre)\s+(?:the\s+)?(?:{method}\s*)?(?:correction|adjustment|adjusting)\b|"
+        rf"\b(?:before|prior\s+to|pre)\s+{method}\b",
+        " raw ",
+        s,
+    )
+    raw = re.search(
+        r"\b(raw|unadjusted|uncorrected|nominal)\b|原始|(?:未|不|无)(?:经|做)?(?:校正|调整)", s
+    )
+    adjusted = re.search(method, s) or re.search(
+        r"\b(adj|adjusted|corrected|correction|adjustment|fdr)\b|校正|调整后|修正后",
+        re.sub(r"(?:未|不|无)(?:经|做)?(?:校正|调整)", "", s),
+    )
+    return {k for k, found in (("p_raw", raw), ("p_adjusted", adjusted)) if found}, methods
+
+
+def question_rules(case):
+    text = "\n".join(
+        case[k]
+        for k in ("question", "instructions", "task", "prompt", "description")
+        if isinstance(case.get(k), str)
+    )
+    intent, methods = cues(text)
+    decimal = r"(?:(?:\d+(?:\.\d+)?|\.\d+)%|0?\.\d+)"
+    alphas = re.findall(
+        rf"(?:α|\balpha\b|显著性水平|significance level)\s*(?:[=:：为]|of)?\s*({decimal})",
+        text,
+        re.I,
+    )
+    alphas += re.findall(rf"({decimal})\s*(?:的)?(?:显著性)?水平", text)
+    comparators = re.findall(
+        rf"(?<![a-z])p(?:\s*值)?\s*(<=|≤|<|＜)\s*(?:α|alpha|{decimal})", text, re.I
+    )
+    sizes = re.findall(r"(?<![a-z])m\s*=\s*(\d+)(?![.\d])", text, re.I)
+    counts = re.findall(
+        r"(?<![一二两三四五六七八九十百\d])([一二两三四五六七八九十]|\d+)\s*(?:项|个(?:终点|指标|比较|假设))\s*(?:做|进行|统一|的)?\s*(?:Holm|BH|Bonferroni|校正)",
+        text,
+        re.I,
+    )
+    digits = dict(zip("一二三四五六七八九十两", [*range(1, 11), 2]))
+    return dict(
+        intent=intent,
+        adjust=methods,
+        text=text,
+        alpha={float(a[:-1]) / 100 if a.endswith("%") else float(a) for a in alphas},
+        m={int(digits.get(n, n)) for n in sizes + counts},
+        reject_if={"<=" if op in ("<=", "≤") else "<" for op in comparators},
+    )
+
+
+def check_intent(case, question, spec, path, role, warnings):
+    """Compare independent field descriptions and prompt to the selected evidence.
+
+    Field names alone never force a result type. Surface mismatches for review
+    if several incompatible readings of the original contract remain possible.
+    """
+    schema = field_schema(case["output_contract"], path)
+    desc = (
+        " ".join(str(schema.get(k, "")) for k in ("description", "title", "role", "meaning"))
+        if isinstance(schema, dict)
+        else str(schema or "")
+    )
+    key = parts(path)[-1]
+    if key.isdecimal() and len(parts(path)) > 1:
+        key = parts(path)[-2]
+    label = re.sub(r"([a-z])([A-Z])", r"\1 \2", key).casefold().replace("_", " ")
+    pname = r"(?<![a-z])p(?![a-z])|pvalue|p值|概率"
+    dname = r"reject|拒绝|判决|decision|significant|是否显著"
+    p_field = bool(re.search(pname, desc.casefold()) or re.search(pname, label))
+    decision = bool(re.search(dname, label) or re.search(dname, desc.casefold()))
+    p_role = role in ("p_adjusted", "p_raw")
+    if not (p_role or role == "reject" or decision or p_field):
+        return
+
+    def review(reason):
+        warnings.append(path + " 待核：" + reason)
+
+    intent, methods = cues(desc)
+    hint, label_methods = cues(label)
+    requested = question["intent"]
+    direct = len(intent) == 1
+    evidence = intent if direct else hint or requested
+    if schema is None:
+        review("在原始契约中未定位到该字段")
+    if decision and role != "reject" and not p_field:
+        review("请核对判决字段及其来源")
+    if p_field and not p_role and not decision:
+        if direct or (hint and hint <= requested):
+            raise ValueError("Original contract asks for a probability at " + path)
+        review("核对该字段是否要求 p 值")
+    if not (p_role or role == "reject"):
+        return
+    if p_role and direct:
+        require(role in intent, "Wrong probability for field description: " + path)
+    elif p_role and hint and hint <= requested and len(hint) == 1:
+        require(role in hint, "Wrong probability for original question: " + path)
+    elif p_role and len(requested) == 1 and p_field and not hint - requested:
+        require(role in requested, "Wrong probability for original question: " + path)
+    elif p_role and (not direct and (len(evidence) != 1 or not requested or hint - requested)):
+        review("原始与校正 p 的对应关系不明确，请核对字段定义")
+    if (
+        p_role
+        and not p_field
+        and not direct
+        and not (
+            label_methods
+            and label_methods == question["adjust"]
+            and hint == {"p_adjusted"}
+            and "p_adjusted" in requested
+            and role == "p_adjusted"
+        )
+    ):
+        review("请确认原题中该字段代表的 p 值")
+    if spec["scope"] == "raw":
+        if direct and intent == {"p_adjusted"} or requested == {"p_adjusted"} and not direct:
+            require(False, "Question requires adjusted inference: " + path)
+        if "p_adjusted" in requested or "p_adjusted" in hint:
+            review("核对该项是否应按多重比较校正")
+    else:
+        if role == "reject" and evidence == {"p_raw"}:
+            review("核对该项判决依据原始 p 还是校正 p")
+        if role == "p_raw" and requested == {"p_adjusted"} and not direct:
+            require(False, "Question requires adjusted p: " + path)
+        if not requested and not direct:
+            review("原问题未明确校正口径")
+        if role == "p_adjusted" and requested == {"p_raw"} and not direct:
+            review("核对是否要求未校正 p")
+        if len(methods) == 1:
+            require(spec["adjust"] in methods, "Field correction differs: " + path)
+        elif label_methods and spec["adjust"] not in label_methods:
+            review("校正方法与字段名提示不同")
+
+
+def check_question(question, specs, warnings):
+    """Apply a unique global requirement only across comparable targets."""
+    relevant = [
+        s
+        for s in specs
+        if set(s["fields"].values()) & {"p_raw", "p_adjusted", "p", "reject", "summary"}
+    ]
+    scopes = {s["scope"] for s in relevant}
+    for s in relevant:
+        for k in ("adjust", "m", "alpha", "reject_if"):
+            choices = question[k]
+            if k not in ("alpha", "reject_if") and s["scope"] == "raw":
+                continue
+            if choices and (len(choices) > 1 or len(scopes) > 1):
+                warnings.append(f"{s['run']} 待核：逐问确认 {k} 的适用范围")
+            elif choices:
+                require(s.get(k, "<=") in choices, "Original question differs on " + k)
+    # A requested p and its decision must come from the same test, even
+    # if separate declarations happen to give the same numerical answer.
+    paired = {}
+    for s in relevant:
+        for path, role in s["fields"].items():
+            if role in ("p", "p_raw", "p_adjusted", "reject"):
+                paired.setdefault(path.rpartition("/")[0], []).append((s, role))
+    for prefix, fields in paired.items():
+        ids = {
+            (s["run"], tuple(s.get("contrast", [])), s.get("x"), s.get("omnibus"), s["scope"])
+            for s, _ in fields
+        }
+        if len(ids) > 1 and any(role == "reject" for _, role in fields):
+            warnings.append(f"{prefix or '/'} 待核：同层 p 与判决含不同检验，逐项确认配对")
+
+
 def audit(root, case_file, result, bindings, fill=False):
     root = Path(root).resolve()
     study, index = {}, {}
@@ -438,12 +672,19 @@ def audit(root, case_file, result, bindings, fill=False):
             and index["study_sha256"] == sha(root / "study.json"),
             "Case or study changed since analysis",
         )
-        require(index["status"] in ("computed", "review"), "Incomplete study")
+        if index["status"] == "partial":
+            from partial import partition
+
+            specs = partition(root, study, index, case_file, specs, result, fill, warnings, seen)
+        else:
+            require(index["status"] in ("computed", "review"), "Incomplete study")
+        case = parse(case_file)
+        question = question_rules(case)
         family = family_check(root, study, index)
         if index["status"] == "review" or family and family["status"] == "review":
             warnings.append("See analysis diagnostics and family sensitivity results")
         checked = {}
-        for i, spec in enumerate(specs):
+        for spec in specs:
             require(
                 isinstance(spec, dict) and spec.get("fields") and isinstance(spec["fields"], dict),
                 "Each answer needs a fields mapping",
@@ -516,6 +757,9 @@ def audit(root, case_file, result, bindings, fill=False):
             population = population_check(spec, plan, run, warnings)
             values, source = fields_for(spec, plan, run, family, folder, len(warnings) > before)
             for at, role in spec["fields"].items():
+                if role == "p":
+                    role = "p_raw" if spec["scope"] == "raw" else "p_adjusted"
+                check_intent(case, question, spec, at, role, warnings)
                 require(role in values, "Unsupported role for this analysis: " + str(role))
                 require(
                     not any(
@@ -538,7 +782,9 @@ def audit(root, case_file, result, bindings, fill=False):
                         )
                 fields[at] = dict(
                     role=role,
-                    answer=i,
+                    answer=next(
+                        j for j, declared in enumerate(study["answers"]) if declared is spec
+                    ),
                     source=source,
                     evidence=origins,
                     basis=spec["basis"],
@@ -546,11 +792,48 @@ def audit(root, case_file, result, bindings, fill=False):
                     population=population,
                     population_checks=sorted(spec.get("population", {})),
                 )
+                if "p_raw" in values:
+                    fields[at]["inference"] = {
+                        k: values[k][0]
+                        for k in (
+                            "p_raw",
+                            "p_adjusted",
+                            "reject",
+                            "alpha",
+                            "reject_if",
+                            "scope",
+                            "m",
+                            "adjust",
+                        )
+                        if k in values
+                    }
                 seen.add(at)
+        check_question(question, specs, warnings)
     else:
         warnings.append(
             "No prespecified answer roles. Review the original question and all values."
         )
+    # Template-only evidence still has a known scope when it addresses a probability directly.
+    # Do not promote a numeric citation in an interpolated sentence to a verified result.
+    for binding in bindings:
+        path = binding["target"]
+        if not path or path in seen or "text" in binding:
+            continue
+        file, _, ptr = binding["source"].partition("#/")
+        if not ptr or Path(file).name not in ("stats.json", "family.json"):
+            continue
+        metric = ptr.rsplit("/", 1)[-1]
+        if metric not in ("p", "p_holm", "adjusted_p"):
+            continue
+        case = parse(case_file)
+        original = question_rules(case)
+        if metric == "p":
+            role, spec = "p_raw", {"scope": "raw"}
+        elif metric == "p_holm":
+            role, spec = "p_adjusted", {"scope": "within", "adjust": "holm"}
+        else:
+            role, spec = "p_adjusted", {"scope": "family", "adjust": parse(root / file)["adjust"]}
+        check_intent(case, original, spec, path, role, warnings)
     missing = uncovered(result, seen)
     if missing:
         warnings.append("Unmapped fields or free prose require human review")
